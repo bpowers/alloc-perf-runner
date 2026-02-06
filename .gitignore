@@ -1,1 +1,5 @@
 *~
+_build/
+site/public/
+site/data/benchmarks.json
+runner.toml
