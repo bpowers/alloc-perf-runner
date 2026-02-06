@@ -36,8 +36,6 @@ alloc-perf-runner/
 │   ├── machine/             # Machine metadata and validation
 │   │   ├── info.go          # Collect CPU, kernel, RAM info
 │   │   └── validate.go      # Check governor, turbo, ASLR settings
-│   └── syssetup/            # Machine preparation
-│       └── setup.go         # Apply low-noise settings (wraps sudo calls)
 ├── scripts/
 │   └── setup-machine.sh     # Machine setup (CPU governor, turbo, ASLR)
 ├── site/                    # Hugo site
@@ -93,6 +91,9 @@ cd site && hugo
 - **Integration tests** that run a single benchmark iteration (or a
   trivially fast synthetic benchmark) end-to-end, verifying the full
   pipeline from execution through result file generation.
+- Integration tests that require external toolchains/submodules (for
+  example, building mesh at HEAD) must be opt-in via build tags and an
+  environment gate. Default `go test ./...` should remain hermetic.
 - Test files go alongside the code they test (`foo_test.go` next to
   `foo.go`).
 - Use `testdata/` directories for golden files (expected benchstat
@@ -114,6 +115,7 @@ cd site && hugo
 
 Keep dependencies minimal. The core runner should depend on:
 - Standard library
+- `github.com/BurntSushi/toml` (for `runner.toml` parsing)
 - `golang.org/x/perf` (for benchstat format compatibility, if we need
   the library -- otherwise just generate the text format ourselves)
 
@@ -131,14 +133,15 @@ commands here so they can be added to sudoers.
 
 ### Commands requiring sudo (add to sudoers as NOPASSWD)
 
-These are the specific commands that `scripts/setup-machine.sh` and
-the runner's machine validation need:
+These are the specific commands that `scripts/setup-machine.sh` needs:
 
 ```sudoers
 # CPU frequency governor -- set all cores to performance mode
 bpowers ALL=(ALL) NOPASSWD: /usr/bin/tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
 # AMD turbo/precision boost -- disable dynamic boost
 bpowers ALL=(ALL) NOPASSWD: /usr/bin/tee /sys/devices/system/cpu/cpufreq/boost
+# Intel turbo -- disable pstate turbo (write 1 to no_turbo)
+bpowers ALL=(ALL) NOPASSWD: /usr/bin/tee /sys/devices/system/cpu/intel_pstate/no_turbo
 # ASLR -- disable address space layout randomization
 bpowers ALL=(ALL) NOPASSWD: /usr/bin/tee /proc/sys/kernel/randomize_va_space
 ```
@@ -157,8 +160,12 @@ The setup script applies all low-noise settings:
 #!/bin/bash
 # Set CPU governor to performance on all cores
 echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
-# Disable AMD precision boost
-echo 0 | sudo tee /sys/devices/system/cpu/cpufreq/boost
+# Disable turbo/boost (AMD or Intel)
+if [[ -f /sys/devices/system/cpu/cpufreq/boost ]]; then
+  echo 0 | sudo tee /sys/devices/system/cpu/cpufreq/boost
+elif [[ -f /sys/devices/system/cpu/intel_pstate/no_turbo ]]; then
+  echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo
+fi
 # Disable ASLR
 echo 0 | sudo tee /proc/sys/kernel/randomize_va_space
 ```
@@ -176,8 +183,14 @@ These settings persist until reboot. The script is idempotent.
   Mann-Whitney U-test, confidence intervals) for free with
   `go tool benchstat`.
 - **Human-readable**: plain text, easy to inspect and debug.
-- **Metadata support**: key-value configuration lines are part of the
-  format spec, so we can embed machine/commit info naturally.
+- **Metadata support**: key-value configuration lines plus sidecar JSON
+  let us keep benchstat-compatible metrics and richer run metadata.
+
+benchstat groups by benchmark name and configuration keys. To ensure
+old-vs-new comparison tables work, run-specific identifiers (commit SHA,
+run timestamp) must not appear in `bench.txt` configuration headers.
+Keep `pkg` stable per allocator and store commit identity in
+`metadata.json` and directory names.
 
 ### Why 10 iterations
 
@@ -243,8 +256,11 @@ For the system allocator (glibc), no LD_PRELOAD is used.
 - `internal/machine/info.go`: collect CPU model, arch, kernel version,
   hostname, RAM, compiler versions.
 - `internal/machine/validate.go`: read sysfs/procfs to verify governor
-  is `performance`, turbo is disabled, ASLR is off. Return clear
-  error messages if not.
+  is `performance`, turbo is disabled, ASLR is off. For turbo checks,
+  support both:
+  - AMD: `/sys/devices/system/cpu/cpufreq/boost == 0`
+  - Intel: `/sys/devices/system/cpu/intel_pstate/no_turbo == 1`
+  Return clear error messages if not.
 - Unit tests with mock sysfs paths.
 
 ### Phase 3: Allocator Building
@@ -256,7 +272,8 @@ For the system allocator (glibc), no LD_PRELOAD is used.
   - Run `bazel build -c opt //src:libmesh.so` (and `//src:fragmenter`).
   - Return path to the built `.so` and fragmenter binary.
   - Clean up worktree on completion (defer).
-- Integration test that builds mesh at HEAD.
+- Integration test that builds mesh at HEAD (opt-in only; excluded from
+  default `go test ./...`).
 
 ### Phase 4: Benchmark Execution
 
@@ -267,13 +284,26 @@ For the system allocator (glibc), no LD_PRELOAD is used.
 - One-time setup: build mimalloc-bench benchmarks via CMake.
   (`cmd/runner setup` subcommand).
 - Run benchmarks in a temp directory on tmpfs for runtime artifacts.
+- Resolve benchmark input files via absolute paths from repository root
+  (for example,
+  `third_party/mimalloc-bench/bench/espresso/largest.espresso` and
+  `third_party/mimalloc-bench/bench/barnes/input`) so benchmark cwd does
+  not affect correctness.
 - Capture MALLOCSTATS=1 output in a separate run.
+- Enforce per-iteration timeout (default `10m`) and abort the run on the
+  first benchmark failure (no automatic retries).
 
 ### Phase 5: Result Collection and Formatting
 
 - `internal/collect/parse.go`: parse GNU time output format
-  (`%E %M %U %S %F %R`) into structured data.
+  (`%e %M %U %S %F %R`) into structured data.
+  - `%e`, `%U`, and `%S` are decimal seconds and are converted to
+    nanoseconds by multiplying by `1e9` and rounding to the nearest
+    integer nanosecond.
 - `internal/collect/format.go`: emit results in Go benchstat format.
+  - Keep benchstat config keys stable across runs. In particular,
+    `pkg` is allocator-stable (for example, `alloc-perf-runner/mesh`)
+    and does not include commit SHA.
 - Write `bench.txt`, `metadata.json`, and `mallocstats.txt` to the
   appropriate `data/` directory.
 - Golden-file tests: given known GNU time output, verify the generated
@@ -284,8 +314,8 @@ For the system allocator (glibc), no LD_PRELOAD is used.
 - `cmd/runner/main.go`: wire up subcommands.
   - `setup`: build mimalloc-bench benchmarks.
   - `run`: full pipeline (validate -> build -> benchmark -> collect).
-  - Flags: `--allocator`, `--ref`, `--iterations`, `--machine-id`
-    (override), `--benchmarks` (subset).
+  - Flags: `--allocator`, `--ref`, `--iterations`, `--bench-timeout`,
+    `--machine-id` (override), `--benchmarks` (subset).
 - Read `runner.toml` for defaults.
 
 ### Phase 7: Website
@@ -299,17 +329,25 @@ For the system allocator (glibc), no LD_PRELOAD is used.
 
 ## Key Invariants
 
-- **Raw data is immutable**: once written to `data/`, result files are
-  never modified. Re-running a benchmark at the same commit overwrites
-  the directory (not appends), producing a complete replacement.
+- **Complete replacement per run key**: re-running a benchmark at the
+  same `machine/allocator/commit` replaces that directory as a full
+  snapshot, not an append.
+- **All-or-nothing writes**: write run output to a temporary directory
+  first; only publish to `data/` after the run succeeds end-to-end.
+  Failed runs must not leave partial `bench.txt` or `metadata.json`
+  files in the final destination.
 - **benchstat compatibility**: `bench.txt` files must always be valid
   input for `go tool benchstat`. If benchstat rejects our output, that
   is a bug.
+- **Comparable benchstat groups**: benchstat config keys in `bench.txt`
+  are stable across commits; commit SHA/date live in `metadata.json`.
 - **No root required for benchmarking**: the runner itself never calls
   sudo. Machine setup is a separate, explicit step.
 - **No network required for benchmarking**: once benchmark binaries and
   the allocator are built, the benchmark run is purely local. No
   external services are contacted.
+- **Fail-fast execution**: benchmark iteration failures and timeouts
+  abort the run immediately, with no automatic retries.
 - **Deterministic output**: given the same input data, `cmd/site`
   produces byte-identical `benchmarks.json`. This prevents unnecessary
   git diffs.
@@ -346,7 +384,7 @@ type BuildResult struct {
     // CommitSHA is the resolved full commit hash.
     CommitSHA string
 
-    // CommitDate is the author date of the commit.
+    // CommitDate is the committer date of the commit (%cI).
     CommitDate time.Time
 
     // Cleanup removes temporary build artifacts (worktrees, etc.).
@@ -403,6 +441,20 @@ mimalloc-bench's `bench.sh`):
 The `<nproc>` value should match the number of available cores on the
 benchmark machine.
 
+Execution contract:
+- Benchmarks run with `cmd.Dir` set to a tmpfs-backed temporary
+  directory for runtime artifacts.
+- Benchmark executables are referenced via absolute paths under
+  `_build/mimalloc-bench/`.
+- Benchmark input files are referenced via absolute paths under
+  `third_party/mimalloc-bench/bench/`.
+- Espresso input path:
+  `third_party/mimalloc-bench/bench/espresso/largest.espresso`
+- Barnes input path:
+  `third_party/mimalloc-bench/bench/barnes/input`
+- Each iteration has a hard timeout (default `10m`), and timeout/failure
+  aborts the full run immediately.
+
 ### Timing and metrics
 
 Each benchmark invocation is wrapped with GNU time:
@@ -420,6 +472,11 @@ GNU time `-f` format fields:
 - `%S`: system CPU time (seconds, decimal)
 - `%F`: major (I/O-requiring) page faults
 - `%R`: minor (reclaims) page faults
+
+Unit conversion rules:
+- `%e`, `%U`, and `%S` are parsed as decimal seconds and converted to
+  integer nanoseconds by `round(seconds * 1e9)`.
+- `%M` is converted from KB to bytes by multiplying by 1024.
 
 Note: GNU time writes to stderr. The benchmark's own stdout/stderr
 should be captured separately (some benchmarks like larson and rptest

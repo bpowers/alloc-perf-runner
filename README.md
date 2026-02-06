@@ -55,9 +55,9 @@ into the repository and published as a static site to
      +---------+-------+
                |
                v
-     +-------------------+
-     | go run ./cmd/site |
-     | generates JSON    |
+     +----------------------------+
+     | go run ./cmd/site generate |
+     | generates JSON             |
      +--------+----------+
               |
               v
@@ -90,6 +90,11 @@ is not part of the primary key. The rationale: compiler upgrades happen
 infrequently on a given machine and don't warrant re-baselining all
 historical results, but the information should be preserved for auditing
 anomalies.
+
+The recorded `commit_date` is the **committer timestamp** (`git show
+--format=%cI`) in RFC3339 format. We use committer time (not author
+time) so timeline ordering matches repository history after rebases and
+cherry-picks.
 
 
 ### Benchmark Suite
@@ -157,7 +162,7 @@ Example `bench.txt` for one run (10 iterations of each benchmark):
 goos: linux
 goarch: amd64
 cpu: AMD Ryzen 9 9950X 16-Core Processor
-pkg: mesh@a12ccdf
+pkg: alloc-perf-runner/mesh
 Unit rss-bytes assume=nothing better=lower
 Unit user-ns/op assume=nothing better=lower
 Unit sys-ns/op assume=nothing better=lower
@@ -176,8 +181,11 @@ Each benchmark has 10 result lines (one per iteration). `benchstat`
 computes medians, confidence intervals, and statistical significance
 (Mann-Whitney U-test) across these samples.
 
-The `pkg` field encodes `<allocator>@<short-sha>` for easy
-identification in benchstat output.
+The `pkg` field is stable per allocator (`alloc-perf-runner/<allocator>`).
+It must **not** include commit SHA or run-specific data; otherwise
+`benchstat` treats each file as a separate group and cannot produce
+old-vs-new comparison tables. Commit identity belongs in `metadata.json`
+and the directory path (`data/<machine>/<allocator>/<sha>/`).
 
 
 ### Result Storage
@@ -233,7 +241,8 @@ The website at mesh.bpowers.net is a static site built with
 
 The generation pipeline:
 
-1. `go run ./cmd/site` reads all `data/**/bench.txt` files and produces
+1. `go run ./cmd/site generate` reads all `data/**/bench.txt` files and
+   produces
    a consolidated JSON data file at `site/data/benchmarks.json`.
 2. Hugo builds the site from `site/`, using JavaScript (Chart.js or
    similar) to render interactive charts from the JSON data.
@@ -285,8 +294,8 @@ It applies the following settings and then validates them:
    dynamic frequency scaling from introducing variance.
 2. **Disables turbo boost / precision boost** -- turbo frequencies are
    thermally dependent and cause measurements to drift over time as the
-   CPU heats up. On AMD: writes to
-   `/sys/devices/system/cpu/cpufreq/boost`. On Intel:
+   CPU heats up. On AMD: writes `0` to
+   `/sys/devices/system/cpu/cpufreq/boost`. On Intel: writes `1` to
    `/sys/devices/system/cpu/intel_pstate/no_turbo`.
 3. **Disables ASLR** -- address space layout randomization changes
    memory layout between runs, affecting cache behavior.
@@ -344,11 +353,21 @@ The runner will:
    via GNU `time`.
 6. Run one additional iteration with `MALLOCSTATS=1` for mesh-specific
    stats.
-7. Write results to `data/<machine-id>/mesh/<sha>/`.
-8. Clean up the temporary worktree.
+7. Stage output into a temporary run directory under `data/`.
+8. If all benchmarks succeed, atomically replace
+   `data/<machine-id>/mesh/<sha>/` with the staged output.
+9. Clean up the temporary worktree and any temporary output directories.
 
 Runtime artifacts (worktrees, temp files) are cleaned up automatically.
 The only persistent output is the result files in `data/`.
+
+Execution semantics:
+
+- Each benchmark iteration runs with a hard timeout (default: `10m`,
+  configurable via `--bench-timeout`).
+- No automatic retries are performed. Any failed iteration aborts the
+  run to avoid mixing partial data and to prevent selective re-runs.
+- Failed runs do not update `data/<machine-id>/<allocator>/<sha>/`.
 
 The machine ID is read from `runner.toml` in the repository root:
 
