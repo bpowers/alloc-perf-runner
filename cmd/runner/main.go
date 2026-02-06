@@ -1,0 +1,366 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/bpowers/alloc-perf-runner/internal/bench"
+	"github.com/bpowers/alloc-perf-runner/internal/build"
+	"github.com/bpowers/alloc-perf-runner/internal/collect"
+	"github.com/bpowers/alloc-perf-runner/internal/config"
+	"github.com/bpowers/alloc-perf-runner/internal/machine"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintf(os.Stderr, "usage: runner <setup|validate|run> [flags]\n")
+		os.Exit(1)
+	}
+
+	ctx := context.Background()
+	var err error
+
+	switch os.Args[1] {
+	case "setup":
+		err = cmdSetup(ctx)
+	case "validate":
+		err = cmdValidate()
+	case "run":
+		err = cmdRun(ctx, os.Args[2:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
+		os.Exit(1)
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func cmdSetup(ctx context.Context) error {
+	repoRoot, err := config.FindRepoRoot(mustGetwd())
+	if err != nil {
+		return err
+	}
+	if err := bench.Setup(ctx, repoRoot); err != nil {
+		return fmt.Errorf("setting up mimalloc-bench: %w", err)
+	}
+	fmt.Println("mimalloc-bench benchmarks built successfully")
+	return nil
+}
+
+func cmdValidate() error {
+	errs := machine.Validate("/")
+	if len(errs) == 0 {
+		fmt.Println("all machine checks passed")
+		return nil
+	}
+	for _, e := range errs {
+		fmt.Fprintf(os.Stderr, "  - %v\n", e)
+	}
+	return fmt.Errorf("%d machine validation check(s) failed", len(errs))
+}
+
+type runFlags struct {
+	allocator    string
+	ref          string
+	iterations   int
+	benchTimeout time.Duration
+	machineID    string
+	benchmarks   string
+}
+
+func parseRunFlags(args []string) (*runFlags, error) {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	f := &runFlags{}
+	fs.StringVar(&f.allocator, "allocator", "", "allocator to benchmark (required)")
+	fs.StringVar(&f.ref, "ref", "HEAD", "git ref to build")
+	fs.IntVar(&f.iterations, "iterations", 10, "iterations per benchmark")
+	fs.DurationVar(&f.benchTimeout, "bench-timeout", 10*time.Minute, "per-iteration timeout")
+	fs.StringVar(&f.machineID, "machine-id", "", "override machine ID from runner.toml")
+	fs.StringVar(&f.benchmarks, "benchmarks", "", "comma-separated benchmark subset")
+
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if f.allocator == "" {
+		return nil, fmt.Errorf("--allocator is required")
+	}
+	return f, nil
+}
+
+func cmdRun(ctx context.Context, args []string) error {
+	flags, err := parseRunFlags(args)
+	if err != nil {
+		return err
+	}
+
+	repoRoot, err := config.FindRepoRoot(mustGetwd())
+	if err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(repoRoot)
+	if err != nil {
+		return err
+	}
+	machineID := cfg.Machine.ID
+	if flags.machineID != "" {
+		machineID = flags.machineID
+	}
+
+	if err := machine.ValidateErr("/"); err != nil {
+		return fmt.Errorf("machine validation failed: %w", err)
+	}
+
+	info, err := machine.Collect()
+	if err != nil {
+		return fmt.Errorf("collecting machine info: %w", err)
+	}
+
+	builder, err := createBuilder(flags.allocator, repoRoot)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("building %s at %s...\n", flags.allocator, flags.ref)
+	result, err := builder.Build(ctx, flags.ref)
+	if err != nil {
+		return fmt.Errorf("building %s at %s: %w", flags.allocator, flags.ref, err)
+	}
+	defer result.Cleanup()
+	fmt.Printf("built %s at %s\n", flags.allocator, result.CommitSHA[:12])
+
+	suite := bench.DefaultSuite()
+	if flags.allocator == "mesh" {
+		suite = bench.MeshSuite()
+	}
+
+	if flags.benchmarks != "" {
+		names := strings.Split(flags.benchmarks, ",")
+		suite, err = bench.FilterBenchmarks(suite, names)
+		if err != nil {
+			return err
+		}
+	}
+
+	benchDir := filepath.Join(repoRoot, "_build", "mimalloc-bench")
+
+	runCfg := bench.RunConfig{
+		BenchDir:  benchDir,
+		RepoRoot:  repoRoot,
+		SharedLib: result.SharedLib,
+		Timeout:   flags.benchTimeout,
+		Nproc:     runtime.NumCPU(),
+	}
+
+	// For allocator-specific benchmarks (e.g., mesh's fragmenter), the binary
+	// comes from the allocator build, not the mimalloc-bench build directory.
+	// Store the override directory so RunIteration can find the executable.
+	extraBinDirs := make(map[string]string)
+	for i, b := range suite {
+		if b.AllocatorSpecific {
+			if binPath, ok := result.ExtraBinaries[b.Executable]; ok {
+				extraBinDirs[b.Name] = filepath.Dir(binPath)
+				suite[i].Executable = filepath.Base(binPath)
+			}
+		}
+	}
+
+	staging, err := os.MkdirTemp(repoRoot, ".bench-staging-*")
+	if err != nil {
+		return fmt.Errorf("creating staging directory: %w", err)
+	}
+	defer os.RemoveAll(staging)
+
+	var runs []collect.BenchmarkRun
+	for _, b := range suite {
+		run := collect.BenchmarkRun{Name: b.Name}
+		for iter := range flags.iterations {
+			fmt.Printf("  %s [%d/%d]\n", b.Name, iter+1, flags.iterations)
+
+			iterCfg := runCfg
+			if dir, ok := extraBinDirs[b.Name]; ok {
+				iterCfg.BenchDir = dir
+			}
+
+			iterResult, err := bench.RunIteration(ctx, iterCfg, b)
+			if err != nil {
+				return fmt.Errorf("benchmark %s iteration %d: %w", b.Name, iter+1, err)
+			}
+
+			timing, err := collect.ParseTimeOutput(iterResult.TimeOutput)
+			if err != nil {
+				return fmt.Errorf("parsing timing for %s iteration %d: %w", b.Name, iter+1, err)
+			}
+
+			run.Iterations = append(run.Iterations, *timing)
+		}
+		runs = append(runs, run)
+	}
+
+	var benchTxt bytes.Buffer
+	fmtCfg := collect.FormatConfig{
+		GoOS:      info.GoOS,
+		GoArch:    info.GoArch,
+		CPU:       info.CPU,
+		Allocator: flags.allocator,
+	}
+	if err := collect.FormatBenchstat(&benchTxt, fmtCfg, runs); err != nil {
+		return fmt.Errorf("formatting benchstat output: %w", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(staging, "bench.txt"), benchTxt.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("writing bench.txt: %w", err)
+	}
+
+	benchNames := make([]string, len(suite))
+	for i, b := range suite {
+		benchNames[i] = b.Name
+	}
+
+	meta := &collect.Metadata{
+		MachineID:   machineID,
+		CPU:         info.CPU,
+		Arch:        info.Arch,
+		Kernel:      info.Kernel,
+		Hostname:    info.Hostname,
+		RAMGB:       info.RAMGB,
+		Allocator:   flags.allocator,
+		Commit:      result.CommitSHA,
+		CommitDate:  result.CommitDate.Format(time.RFC3339),
+		Date:        time.Now().UTC().Format(time.RFC3339),
+		Iterations:  flags.iterations,
+		CPUGovernor: "performance",
+		TurboBoost:  false,
+		ASLR:        false,
+		Benchmarks:  benchNames,
+	}
+
+	metaFile, err := os.Create(filepath.Join(staging, "metadata.json"))
+	if err != nil {
+		return fmt.Errorf("creating metadata.json: %w", err)
+	}
+	if err := collect.WriteMetadata(metaFile, meta); err != nil {
+		metaFile.Close()
+		return fmt.Errorf("writing metadata.json: %w", err)
+	}
+	metaFile.Close()
+
+	if flags.allocator == "mesh" {
+		if err := runMallocStats(ctx, staging, runCfg, suite); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: MALLOCSTATS run failed: %v\n", err)
+		}
+	}
+
+	finalDir := filepath.Join(repoRoot, "data", machineID, flags.allocator, result.CommitSHA)
+	if err := atomicPublish(staging, finalDir); err != nil {
+		return fmt.Errorf("publishing results: %w", err)
+	}
+
+	fmt.Printf("results written to %s\n", finalDir)
+	return nil
+}
+
+func runMallocStats(ctx context.Context, staging string, cfg bench.RunConfig, suite []bench.Benchmark) error {
+	fmt.Println("  running MALLOCSTATS=1 iteration...")
+
+	var statsBench bench.Benchmark
+	found := false
+	for _, b := range suite {
+		if !b.AllocatorSpecific {
+			statsBench = b
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("no non-allocator-specific benchmark available for MALLOCSTATS run")
+	}
+
+	executable := filepath.Join(cfg.BenchDir, statsBench.Executable)
+	args := statsBench.Args(cfg.Nproc)
+
+	resolvedArgs := make([]string, len(args))
+	for i, arg := range args {
+		if strings.HasPrefix(arg, "third_party/") {
+			resolvedArgs[i] = filepath.Join(cfg.RepoRoot, arg)
+		} else {
+			resolvedArgs[i] = arg
+		}
+	}
+
+	allArgs := append([]string{executable}, resolvedArgs...)
+	cmd := exec.CommandContext(ctx, allArgs[0], allArgs[1:]...)
+	cmd.Dir = os.TempDir()
+
+	env := os.Environ()
+	if cfg.SharedLib != "" {
+		env = append(env, "LD_PRELOAD="+cfg.SharedLib)
+	}
+	env = append(env, "MALLOCSTATS=1")
+	cmd.Env = env
+
+	if statsBench.StdinFile != "" {
+		f, err := os.Open(filepath.Join(cfg.RepoRoot, statsBench.StdinFile))
+		if err != nil {
+			return fmt.Errorf("opening stdin for MALLOCSTATS: %w", err)
+		}
+		defer f.Close()
+		cmd.Stdin = f
+	}
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return err
+	}
+
+	return os.WriteFile(filepath.Join(staging, "mallocstats.txt"), output, 0o644)
+}
+
+func createBuilder(allocator, repoRoot string) (build.Builder, error) {
+	switch allocator {
+	case "mesh":
+		meshDir := filepath.Join(repoRoot, "mesh")
+		return build.NewMeshBuilder(meshDir), nil
+	case "glibc":
+		return &build.GlibcBuilder{}, nil
+	default:
+		return nil, fmt.Errorf("unknown allocator %q", allocator)
+	}
+}
+
+func atomicPublish(staging, finalDir string) error {
+	parentDir := filepath.Dir(finalDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("creating parent directory %s: %w", parentDir, err)
+	}
+
+	if err := os.RemoveAll(finalDir); err != nil {
+		return fmt.Errorf("removing existing directory %s: %w", finalDir, err)
+	}
+
+	if err := os.Rename(staging, finalDir); err != nil {
+		return fmt.Errorf("moving staging to %s: %w", finalDir, err)
+	}
+
+	return nil
+}
+
+func mustGetwd() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: getting working directory: %v\n", err)
+		os.Exit(1)
+	}
+	return dir
+}

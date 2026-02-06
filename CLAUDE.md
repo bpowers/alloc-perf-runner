@@ -19,27 +19,45 @@ Primary language: **Go 1.25**. Tooling (benchstat, hugo) managed via
 ```
 alloc-perf-runner/
 ├── cmd/
-│   ├── runner/              # Main benchmark CLI
-│   │   └── main.go
+│   ├── runner/              # Main benchmark CLI (setup, validate, run)
+│   │   ├── main.go
+│   │   └── main_test.go
 │   └── site/                # Site data generation CLI
-│       └── main.go
+│       ├── main.go
+│       └── main_test.go
 ├── internal/
 │   ├── bench/               # Benchmark definitions and execution
-│   │   ├── suite.go         # Benchmark suite configuration
-│   │   └── run.go           # Individual benchmark execution
+│   │   ├── suite.go         # Benchmark suite configuration (13 + fragmenter)
+│   │   ├── suite_test.go
+│   │   ├── run.go           # Individual benchmark execution via GNU time
+│   │   ├── run_test.go
+│   │   └── setup.go         # Build mimalloc-bench via cmake
 │   ├── build/               # Allocator building
-│   │   ├── builder.go       # Builder interface
-│   │   └── mesh.go          # Mesh-specific builder (git worktree + bazel)
+│   │   ├── builder.go       # Builder interface + BuildResult type
+│   │   ├── builder_test.go
+│   │   ├── glibc.go         # System allocator (no-op builder)
+│   │   ├── mesh.go          # Mesh builder (git worktree + bazel)
+│   │   └── mesh_test.go
 │   ├── collect/             # Result collection and formatting
-│   │   ├── parse.go         # Parse GNU time + benchmark output
-│   │   └── format.go        # Emit Go benchstat format
+│   │   ├── parse.go         # Parse GNU time output to TimingResult
+│   │   ├── parse_test.go
+│   │   ├── format.go        # Emit Go benchstat format
+│   │   ├── format_test.go
+│   │   ├── metadata.go      # Write metadata.json
+│   │   ├── metadata_test.go
+│   │   └── testdata/
+│   │       └── bench_golden.txt
+│   ├── config/              # Configuration and repo root detection
+│   │   ├── config.go        # Load runner.toml, FindRepoRoot
+│   │   └── config_test.go
 │   ├── machine/             # Machine metadata and validation
 │   │   ├── info.go          # Collect CPU, kernel, RAM info
-│   │   └── validate.go      # Check governor, turbo, ASLR settings
+│   │   ├── info_test.go
+│   │   ├── validate.go      # Check governor, turbo, ASLR settings
+│   │   └── validate_test.go
 ├── scripts/
 │   └── setup-machine.sh     # Machine setup (CPU governor, turbo, ASLR)
-├── site/                    # Hugo site
-│   ├── hugo.toml
+├── site/                    # Hugo site (templates not yet implemented)
 │   ├── layouts/
 │   ├── static/
 │   ├── content/
@@ -113,13 +131,13 @@ cd site && hugo
 
 ### Dependencies
 
-Keep dependencies minimal. The core runner should depend on:
+Keep dependencies minimal. The core runner depends on:
 - Standard library
 - `github.com/BurntSushi/toml` (for `runner.toml` parsing)
-- `golang.org/x/perf` (for benchstat format compatibility, if we need
-  the library -- otherwise just generate the text format ourselves)
 
-Tool dependencies in `go.mod`:
+We generate the benchstat text format ourselves (no library needed).
+
+Tool dependencies (not yet added to `go.mod`):
 - `golang.org/x/perf/cmd/benchstat` (via `go tool benchstat`)
 - `github.com/gohugoio/hugo` (via `go tool hugo`, for site generation)
 
@@ -241,90 +259,81 @@ is injected at load time via `LD_PRELOAD=<path>/liballocator.so`.
 For the system allocator (glibc), no LD_PRELOAD is used.
 
 
-## Implementation Phases
+## Implementation Status
 
-### Phase 1: Project Scaffolding
+Phases 1-6 are complete with 48 passing tests across 7 packages.
+Phase 7 (Hugo site templates) is not yet implemented.
 
-- Initialize `go.mod` targeting Go 1.25.
-- Set up directory structure.
-- Add tool dependencies (benchstat, hugo) to `go.mod`.
-- Create `runner.toml` configuration with machine ID.
-- Write `scripts/setup-machine.sh`.
+### Phase 1: Project Scaffolding -- DONE
 
-### Phase 2: Machine Metadata and Validation
+- `go.mod` targeting Go 1.25 with `github.com/BurntSushi/toml`.
+- Directory structure matching the layout above.
+- `scripts/setup-machine.sh` for machine configuration.
+- `internal/config/` for `runner.toml` loading and repo root detection.
 
-- `internal/machine/info.go`: collect CPU model, arch, kernel version,
-  hostname, RAM, compiler versions.
-- `internal/machine/validate.go`: read sysfs/procfs to verify governor
-  is `performance`, turbo is disabled, ASLR is off. For turbo checks,
-  support both:
-  - AMD: `/sys/devices/system/cpu/cpufreq/boost == 0`
-  - Intel: `/sys/devices/system/cpu/intel_pstate/no_turbo == 1`
-  Return clear error messages if not.
-- Unit tests with mock sysfs paths.
+### Phase 2: Machine Metadata and Validation -- DONE
 
-### Phase 3: Allocator Building
+- `internal/machine/info.go`: collects CPU model, arch, kernel version,
+  hostname, RAM via `/proc/cpuinfo`, `/proc/meminfo`, `syscall.Uname`.
+- `internal/machine/validate.go`: reads sysfs/procfs to verify governor,
+  turbo boost, and ASLR. Accepts a base path for testability. Returns
+  all errors, not just the first.
+- Unit tests with mock sysfs directory trees.
 
-- `internal/build/builder.go`: define the builder interface.
-- `internal/build/mesh.go`: implement mesh builder.
-  - Resolve git ref to full SHA (in the mesh submodule).
-  - Create git worktree at the target SHA in a temp directory.
-  - Run `bazel build -c opt //src:libmesh.so` (and `//src:fragmenter`).
-  - Return path to the built `.so` and fragmenter binary.
-  - Clean up worktree on completion (defer).
-- Integration test that builds mesh at HEAD (opt-in only; excluded from
-  default `go test ./...`).
+### Phase 3: Allocator Building -- DONE
 
-### Phase 4: Benchmark Execution
+- `internal/build/builder.go`: Builder interface + BuildResult type.
+- `internal/build/glibc.go`: no-op builder for system allocator.
+- `internal/build/mesh.go`: git worktree + bazel build, with
+  `sync.Once`-guarded cleanup. Finds bazel/bazelisk wrapper in mesh dir.
+- Tests use temporary git repos for ref resolution and worktree logic.
 
-- `internal/bench/suite.go`: define the benchmark suite (names,
-  commands, arguments).
-- `internal/bench/run.go`: execute a single benchmark with LD_PRELOAD
-  and GNU time, parse the output.
-- One-time setup: build mimalloc-bench benchmarks via CMake.
-  (`cmd/runner setup` subcommand).
-- Run benchmarks in a temp directory on tmpfs for runtime artifacts.
-- Resolve benchmark input files via absolute paths from repository root
-  (for example,
-  `third_party/mimalloc-bench/bench/espresso/largest.espresso` and
-  `third_party/mimalloc-bench/bench/barnes/input`) so benchmark cwd does
-  not affect correctness.
-- Capture MALLOCSTATS=1 output in a separate run.
-- Enforce per-iteration timeout (default `10m`) and abort the run on the
-  first benchmark failure (no automatic retries).
+### Phase 4: Benchmark Execution -- DONE
 
-### Phase 5: Result Collection and Formatting
+- `internal/bench/suite.go`: 13 mimalloc-bench benchmarks + fragmenter.
+  Args functions take nproc for core-count-dependent benchmarks.
+- `internal/bench/run.go`: wraps execution with `/usr/bin/time -f`,
+  handles LD_PRELOAD, stdin redirection (barnes), and timeout.
+- `internal/bench/setup.go`: builds mimalloc-bench via cmake into
+  `_build/mimalloc-bench/`.
 
-- `internal/collect/parse.go`: parse GNU time output format
-  (`%e %M %U %S %F %R`) into structured data.
-  - `%e`, `%U`, and `%S` are decimal seconds and are converted to
-    nanoseconds by multiplying by `1e9` and rounding to the nearest
-    integer nanosecond.
-- `internal/collect/format.go`: emit results in Go benchstat format.
-  - Keep benchstat config keys stable across runs. In particular,
-    `pkg` is allocator-stable (for example, `alloc-perf-runner/mesh`)
-    and does not include commit SHA.
-- Write `bench.txt`, `metadata.json`, and `mallocstats.txt` to the
-  appropriate `data/` directory.
-- Golden-file tests: given known GNU time output, verify the generated
-  benchstat file matches expected output exactly.
+### Phase 5: Result Collection and Formatting -- DONE
 
-### Phase 6: CLI Integration
+- `internal/collect/parse.go`: parses GNU time `%e %M %U %S %F %R`
+  format. Seconds to nanoseconds via `math.Round(sec * 1e9)`, KB to
+  bytes via `* 1024`.
+- `internal/collect/format.go`: emits valid Go benchstat format with
+  custom Unit declarations for RSS, user/sys time, page faults.
+- `internal/collect/metadata.go`: writes indented JSON metadata.
+- Golden-file test verifies exact benchstat output.
 
-- `cmd/runner/main.go`: wire up subcommands.
-  - `setup`: build mimalloc-bench benchmarks.
-  - `run`: full pipeline (validate -> build -> benchmark -> collect).
-  - Flags: `--allocator`, `--ref`, `--iterations`, `--bench-timeout`,
-    `--machine-id` (override), `--benchmarks` (subset).
-- Read `runner.toml` for defaults.
+### Phase 6: CLI Integration -- DONE
 
-### Phase 7: Website
+- `cmd/runner/main.go`: subcommands `setup`, `validate`, `run`.
+  All flags from the spec: `--allocator`, `--ref`, `--iterations`,
+  `--bench-timeout`, `--machine-id`, `--benchmarks`.
+  All-or-nothing writes via staging dir + `os.Rename`.
+  MALLOCSTATS=1 sidecar run for mesh.
+- `cmd/site/main.go`: reads `data/**/` tree, produces deterministic
+  `site/data/benchmarks.json` sorted by commit date.
 
-- `cmd/site/main.go`: read all `data/**/bench.txt` and
-  `data/**/metadata.json`, produce `site/data/benchmarks.json`.
-- Hugo site with templates for overview and detail pages.
-- Chart.js (or similar) for interactive timeline charts.
-- Deploy script for GitHub Pages.
+### Phase 7: Website -- NOT YET IMPLEMENTED
+
+- `cmd/site generate` is done (produces `benchmarks.json`).
+- Still needed: Hugo templates, Chart.js charts, GitHub Pages deploy.
+  - `site/hugo.toml` configuration.
+  - Overview page with per-machine timeline charts.
+  - Benchmark detail pages with iteration distributions.
+  - Machine selector for switching between testbeds.
+  - Deploy script for `gh-pages` branch.
+
+### Future Work (not planned for initial implementation)
+
+- Integration tests behind `//go:build integration` that actually build
+  mesh and run a benchmark end-to-end.
+- Tool dependencies in `go.mod` (benchstat, hugo) via `go tool`.
+- Additional allocator builders (mimalloc, jemalloc, tcmalloc, hoard).
+- PR comment integration for automated regression detection.
 
 
 ## Key Invariants

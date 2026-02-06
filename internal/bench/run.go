@@ -1,0 +1,123 @@
+package bench
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type RunConfig struct {
+	BenchDir  string
+	RepoRoot  string
+	SharedLib string
+	Timeout   time.Duration
+	Nproc     int
+}
+
+type IterationResult struct {
+	BenchmarkName string
+	TimeOutput    string
+	Stdout        []byte
+	Stderr        []byte
+}
+
+const timeFormat = "%e %M %U %S %F %R"
+
+func RunIteration(ctx context.Context, cfg RunConfig, bench Benchmark) (*IterationResult, error) {
+	executable := filepath.Join(cfg.BenchDir, bench.Executable)
+
+	args := buildArgs(cfg, bench, executable)
+	cmdCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, "/usr/bin/time", args...)
+
+	tmpDir, err := os.MkdirTemp("", "bench-run-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating temp dir for benchmark %s: %w", bench.Name, err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cmd.Dir = tmpDir
+	cmd.Env = buildEnv(cfg.SharedLib)
+
+	if bench.StdinFile != "" {
+		stdinPath := filepath.Join(cfg.RepoRoot, bench.StdinFile)
+		f, err := os.Open(stdinPath)
+		if err != nil {
+			return nil, fmt.Errorf("opening stdin file for %s: %w", bench.Name, err)
+		}
+		defer f.Close()
+		cmd.Stdin = f
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		if cmdCtx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("benchmark %s timed out after %s", bench.Name, cfg.Timeout)
+		}
+		return nil, fmt.Errorf("running benchmark %s: %w\nstderr: %s", bench.Name, err, stderr.String())
+	}
+
+	timeOutput, benchStderr := extractTimeOutput(stderr.String())
+	if timeOutput == "" {
+		return nil, fmt.Errorf("benchmark %s: no GNU time output found in stderr", bench.Name)
+	}
+
+	return &IterationResult{
+		BenchmarkName: bench.Name,
+		TimeOutput:    timeOutput,
+		Stdout:        stdout.Bytes(),
+		Stderr:        []byte(benchStderr),
+	}, nil
+}
+
+func buildArgs(cfg RunConfig, bench Benchmark, executable string) []string {
+	args := []string{"-f", timeFormat, executable}
+	if benchArgs := bench.Args(cfg.Nproc); len(benchArgs) > 0 {
+		resolved := make([]string, len(benchArgs))
+		for i, arg := range benchArgs {
+			if strings.HasPrefix(arg, "third_party/") {
+				resolved[i] = filepath.Join(cfg.RepoRoot, arg)
+			} else {
+				resolved[i] = arg
+			}
+		}
+		args = append(args, resolved...)
+	}
+	return args
+}
+
+func buildEnv(sharedLib string) []string {
+	env := os.Environ()
+	if sharedLib != "" {
+		env = append(env, "LD_PRELOAD="+sharedLib)
+	}
+	return env
+}
+
+// extractTimeOutput splits stderr into the GNU time line (last line matching
+// our expected format of 6 space-separated values) and the remaining
+// benchmark stderr output.
+func extractTimeOutput(stderr string) (timeLine, rest string) {
+	stderr = strings.TrimRight(stderr, "\n")
+	lines := strings.Split(stderr, "\n")
+
+	for i := len(lines) - 1; i >= 0; i-- {
+		fields := strings.Fields(lines[i])
+		if len(fields) == 6 {
+			timeLine = lines[i]
+			rest = strings.Join(append(lines[:i], lines[i+1:]...), "\n")
+			return timeLine, rest
+		}
+	}
+	return "", stderr
+}
