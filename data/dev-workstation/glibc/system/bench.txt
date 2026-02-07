@@ -1,0 +1,15 @@
+goos: linux
+goarch: amd64
+cpu: AMD Ryzen 9 9950X 16-Core Processor
+pkg: alloc-perf-runner/glibc
+Unit rss-bytes assume=nothing better=lower
+Unit user-ns/op assume=nothing better=lower
+Unit sys-ns/op assume=nothing better=lower
+Unit page-faults assume=nothing better=lower
+Unit page-reclaims assume=nothing better=lower
+BenchmarkCfrac 1 2730000000 ns/op 2764800 rss-bytes 2720000000 user-ns/op 0 sys-ns/op 0 page-faults 358 page-reclaims
+BenchmarkCfrac 1 2760000000 ns/op 2764800 rss-bytes 2750000000 user-ns/op 0 sys-ns/op 0 page-faults 358 page-reclaims
+BenchmarkCfrac 1 2800000000 ns/op 2502656 rss-bytes 2790000000 user-ns/op 0 sys-ns/op 0 page-faults 358 page-reclaims
+BenchmarkMallocLarge 1 1260000000 ns/op 546340864 rss-bytes 950000000 user-ns/op 300000000 sys-ns/op 0 page-faults 510504 page-reclaims
+BenchmarkMallocLarge 1 1320000000 ns/op 545931264 rss-bytes 1010000000 user-ns/op 300000000 sys-ns/op 0 page-faults 510504 page-reclaims
+BenchmarkMallocLarge 1 1370000000 ns/op 545812480 rss-bytes 1050000000 user-ns/op 300000000 sys-ns/op 0 page-faults 510504 page-reclaims

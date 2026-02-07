@@ -1,0 +1,20 @@
+{
+  "machine_id": "dev-workstation",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "arch": "amd64",
+  "kernel": "6.18.8-200.fc43.x86_64",
+  "hostname": "vyze",
+  "ram_gb": 60,
+  "allocator": "mesh",
+  "commit": "a12ccdf3892c0e64ef49e11a7a1ee27cf3fe7e79",
+  "commit_date": "2026-02-02T15:23:32-05:00",
+  "date": "2026-02-06T21:29:43Z",
+  "iterations": 3,
+  "cpu_governor": "performance",
+  "turbo_boost": false,
+  "aslr": false,
+  "benchmarks": [
+    "cfrac",
+    "malloc-large"
+  ]
+}

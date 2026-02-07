@@ -1,0 +1,7 @@
+{{ define "main" }}
+<div id="charts-container"></div>
+<script>
+  window.benchmarkData = {{ .Site.Data.benchmarks | jsonify | safeJS }};
+</script>
+<script src="{{ "js/charts.js" | relURL }}"></script>
+{{ end }}

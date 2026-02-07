@@ -1,0 +1,8 @@
+baseURL = "https://mesh.bpowers.net/"
+languageCode = "en-us"
+title = "Mesh Allocator Performance"
+
+[taxonomies]
+
+[params]
+  description = "Performance tracking for the Mesh memory allocator"

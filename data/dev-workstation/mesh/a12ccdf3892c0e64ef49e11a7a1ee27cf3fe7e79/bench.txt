@@ -1,0 +1,15 @@
+goos: linux
+goarch: amd64
+cpu: AMD Ryzen 9 9950X 16-Core Processor
+pkg: alloc-perf-runner/mesh
+Unit rss-bytes assume=nothing better=lower
+Unit user-ns/op assume=nothing better=lower
+Unit sys-ns/op assume=nothing better=lower
+Unit page-faults assume=nothing better=lower
+Unit page-reclaims assume=nothing better=lower
+BenchmarkCfrac 1 3050000000 ns/op 3629056 rss-bytes 3040000000 user-ns/op 0 sys-ns/op 0 page-faults 1479 page-reclaims
+BenchmarkCfrac 1 3040000000 ns/op 3629056 rss-bytes 3030000000 user-ns/op 0 sys-ns/op 0 page-faults 1479 page-reclaims
+BenchmarkCfrac 1 3050000000 ns/op 3366912 rss-bytes 3040000000 user-ns/op 0 sys-ns/op 0 page-faults 1479 page-reclaims
+BenchmarkMallocLarge 1 4870000000 ns/op 459481088 rss-bytes 790000000 user-ns/op 4050000000 sys-ns/op 0 page-faults 5175145 page-reclaims
+BenchmarkMallocLarge 1 4900000000 ns/op 457539584 rss-bytes 730000000 user-ns/op 4140000000 sys-ns/op 0 page-faults 5175003 page-reclaims
+BenchmarkMallocLarge 1 4900000000 ns/op 458461184 rss-bytes 730000000 user-ns/op 4130000000 sys-ns/op 0 page-faults 5174906 page-reclaims

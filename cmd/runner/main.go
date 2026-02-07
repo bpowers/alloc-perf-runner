@@ -138,7 +138,11 @@ func cmdRun(ctx context.Context, args []string) error {
 		return fmt.Errorf("building %s at %s: %w", flags.allocator, flags.ref, err)
 	}
 	defer result.Cleanup()
-	fmt.Printf("built %s at %s\n", flags.allocator, result.CommitSHA[:12])
+	if result.CommitSHA != "" {
+		fmt.Printf("built %s at %s\n", flags.allocator, result.CommitSHA[:12])
+	} else {
+		fmt.Printf("using system %s\n", flags.allocator)
+	}
 
 	suite := bench.DefaultSuite()
 	if flags.allocator == "mesh" {
@@ -228,6 +232,11 @@ func cmdRun(ctx context.Context, args []string) error {
 		benchNames[i] = b.Name
 	}
 
+	commitID := result.CommitSHA
+	if commitID == "" {
+		commitID = "system"
+	}
+
 	meta := &collect.Metadata{
 		MachineID:   machineID,
 		CPU:         info.CPU,
@@ -236,8 +245,8 @@ func cmdRun(ctx context.Context, args []string) error {
 		Hostname:    info.Hostname,
 		RAMGB:       info.RAMGB,
 		Allocator:   flags.allocator,
-		Commit:      result.CommitSHA,
-		CommitDate:  result.CommitDate.Format(time.RFC3339),
+		Commit:      commitID,
+		CommitDate:  formatCommitDate(result.CommitDate),
 		Date:        time.Now().UTC().Format(time.RFC3339),
 		Iterations:  flags.iterations,
 		CPUGovernor: "performance",
@@ -262,7 +271,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 	}
 
-	finalDir := filepath.Join(repoRoot, "data", machineID, flags.allocator, result.CommitSHA)
+	finalDir := filepath.Join(repoRoot, "data", machineID, flags.allocator, commitID)
 	if err := atomicPublish(staging, finalDir); err != nil {
 		return fmt.Errorf("publishing results: %w", err)
 	}
@@ -354,6 +363,13 @@ func atomicPublish(staging, finalDir string) error {
 	}
 
 	return nil
+}
+
+func formatCommitDate(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339)
 }
 
 func mustGetwd() string {
