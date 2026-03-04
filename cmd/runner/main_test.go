@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/bpowers/alloc-perf-runner/internal/bench"
 	"github.com/bpowers/alloc-perf-runner/internal/collect"
 	"github.com/bpowers/alloc-perf-runner/internal/config"
 	"github.com/bpowers/alloc-perf-runner/internal/machine"
@@ -316,6 +319,7 @@ func TestBuildRunMetadataUsesObservedSettings(t *testing.T) {
 		Kernel:   "6.0.0-test",
 		Hostname: "perfbox",
 		RAMGB:    32,
+		NumCPU:   24,
 	}
 	settings := &machine.Settings{
 		CPUGovernor: "powersave",
@@ -338,7 +342,7 @@ func TestBuildRunMetadataUsesObservedSettings(t *testing.T) {
 	commitDate := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	runDate := time.Date(2026, 1, 3, 4, 5, 6, 0, time.UTC)
 
-	got := buildRunMetadata("machine-a", "mesh", "deadbeef", commitDate, runDate, 7, benchmarks, info, settings, provenance)
+	got := buildRunMetadata("machine-a", "mesh", "deadbeef", commitDate, runDate, 7, 12, benchmarks, info, settings, provenance)
 	want := &collect.Metadata{
 		MachineID:           "machine-a",
 		CPU:                 "Test CPU",
@@ -346,6 +350,8 @@ func TestBuildRunMetadataUsesObservedSettings(t *testing.T) {
 		Kernel:              "6.0.0-test",
 		Hostname:            "perfbox",
 		RAMGB:               32,
+		NumCPU:              24,
+		Nproc:               12,
 		Allocator:           "mesh",
 		Commit:              "deadbeef",
 		CommitDate:          "2026-01-02T03:04:05Z",
@@ -368,5 +374,120 @@ func TestBuildRunMetadataUsesObservedSettings(t *testing.T) {
 
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("buildRunMetadata mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestRunMallocStatsUsesIsolatedTempDir(t *testing.T) {
+	repoRoot := t.TempDir()
+	benchDir := t.TempDir()
+	staging := t.TempDir()
+
+	scriptPath := filepath.Join(benchDir, "statsbench.sh")
+	script := "#!/bin/sh\n" +
+		"echo PWD=$PWD\n" +
+		"echo MALLOCSTATS=$MALLOCSTATS\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake benchmark: %v", err)
+	}
+
+	suite := []bench.Benchmark{
+		{
+			Name:       "statsbench",
+			Executable: "statsbench.sh",
+			Args:       func(int) []string { return nil },
+		},
+	}
+	cfg := bench.RunConfig{
+		BenchDir: benchDir,
+		RepoRoot: repoRoot,
+		Timeout:  time.Minute,
+		Nproc:    1,
+	}
+
+	if err := runMallocStats(context.Background(), staging, cfg, suite); err != nil {
+		t.Fatalf("runMallocStats() error = %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(staging, "mallocstats.txt"))
+	if err != nil {
+		t.Fatalf("reading mallocstats.txt: %v", err)
+	}
+	out := string(data)
+	if !strings.Contains(out, "MALLOCSTATS=1") {
+		t.Fatalf("mallocstats output missing MALLOCSTATS=1: %q", out)
+	}
+	if strings.Contains(out, "PWD="+os.TempDir()+"\n") {
+		t.Fatalf("mallocstats ran in shared os.TempDir(): %q", out)
+	}
+}
+
+func TestRunMallocStatsPropagatesBenchmarkFailure(t *testing.T) {
+	benchDir := t.TempDir()
+	staging := t.TempDir()
+
+	scriptPath := filepath.Join(benchDir, "failing.sh")
+	script := "#!/bin/sh\n" +
+		"echo fail\n" +
+		"exit 9\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake benchmark: %v", err)
+	}
+
+	suite := []bench.Benchmark{
+		{
+			Name:       "failing",
+			Executable: "failing.sh",
+			Args:       func(int) []string { return nil },
+		},
+	}
+	cfg := bench.RunConfig{
+		BenchDir: benchDir,
+		RepoRoot: t.TempDir(),
+		Timeout:  time.Minute,
+		Nproc:    1,
+	}
+
+	if err := runMallocStats(context.Background(), staging, cfg, suite); err == nil {
+		t.Fatal("runMallocStats() expected error when benchmark command fails")
+	}
+}
+
+func TestNormalizeBenchmarkNames(t *testing.T) {
+	t.Run("empty input", func(t *testing.T) {
+		got, err := normalizeBenchmarkNames("")
+		if err != nil {
+			t.Fatalf("normalizeBenchmarkNames() error = %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("len(got) = %d, want 0", len(got))
+		}
+	})
+
+	t.Run("trims and dedupes", func(t *testing.T) {
+		got, err := normalizeBenchmarkNames("cfrac, espresso,cfrac, malloc-large ,,espresso")
+		if err != nil {
+			t.Fatalf("normalizeBenchmarkNames() error = %v", err)
+		}
+		want := []string{"cfrac", "espresso", "malloc-large"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("normalizeBenchmarkNames() = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("rejects separators without names", func(t *testing.T) {
+		if _, err := normalizeBenchmarkNames(" ,, "); err == nil {
+			t.Fatal("normalizeBenchmarkNames() expected error")
+		}
+	})
+}
+
+func TestNewSignalContextCancelsOnStop(t *testing.T) {
+	ctx, stop := newSignalContext()
+	stop()
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("context was not canceled after stop()")
 	}
 }

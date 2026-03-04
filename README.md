@@ -96,6 +96,12 @@ The recorded `commit_date` is the **committer timestamp** (`git show
 time) so timeline ordering matches repository history after rebases and
 cherry-picks.
 
+For `glibc`, we intentionally use a single mutable commit key:
+`data/<machine>/glibc/system/`. Re-running the glibc baseline replaces
+that directory in place. This is a current design choice to keep the
+baseline simple and comparable to "today's system allocator"; it is not
+an append-only history key.
+
 
 ### Benchmark Suite
 
@@ -326,6 +332,10 @@ go run ./cmd/runner setup
 This builds the benchmark binaries from `third_party/mimalloc-bench/bench/`
 via CMake into a build directory. The binaries are allocator-agnostic
 and do not need to be rebuilt when testing different allocators.
+`setup` also writes a provenance stamp recording the exact
+`third_party/mimalloc-bench` commit used to produce those binaries.
+`run` requires this stamp and will fail with instructions to rerun
+`setup` if it is missing.
 
 
 ### Running Benchmarks
@@ -358,9 +368,10 @@ The runner will:
 5. Run each benchmark 10 times with `LD_PRELOAD`, collecting metrics
    via GNU `time`.
 6. Run one additional iteration with `MALLOCSTATS=1` for mesh-specific
-   stats.
+   stats. If this MALLOCSTATS run fails, the entire benchmark run fails.
 7. Stage output into a temporary run directory under `data/`.
-8. If all benchmarks succeed, atomically replace
+8. If all benchmarks (including MALLOCSTATS for mesh) succeed,
+   atomically replace
    `data/<machine-id>/mesh/<sha>/` with the staged output.
 9. Clean up the temporary worktree and any temporary output directories.
 
@@ -374,6 +385,8 @@ Execution semantics:
 - No automatic retries are performed. Any failed iteration aborts the
   run to avoid mixing partial data and to prevent selective re-runs.
 - Failed runs do not update `data/<machine-id>/<allocator>/<sha>/`.
+- For mesh, MALLOCSTATS is mandatory; any MALLOCSTATS failure aborts
+  the run with no publish.
 
 The machine ID is read from `runner.toml` in the repository root:
 
@@ -416,6 +429,9 @@ cd site && hugo
 ```
 
 The built site is in `site/public/` and can be deployed to GitHub Pages.
+`site generate` is strict: incomplete run directories (missing
+`bench.txt` or `metadata.json`) and metadata/path mismatches are hard
+errors.
 
 
 ## Noise Reduction

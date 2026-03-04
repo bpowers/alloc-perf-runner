@@ -14,6 +14,8 @@ func TestWriteMetadata(t *testing.T) {
 		Kernel:      "6.12.0-0.rc5.20241030gitb8a99755a397.fc42.x86_64",
 		Hostname:    "benchhost",
 		RAMGB:       64,
+		NumCPU:      16,
+		Nproc:       16,
 		Allocator:   "mesh",
 		Commit:      "abc123def456",
 		CommitDate:  "2024-01-15T10:30:00-05:00",
@@ -43,6 +45,12 @@ func TestWriteMetadata(t *testing.T) {
 	}
 	if decoded.Iterations != m.Iterations {
 		t.Errorf("Iterations = %d, want %d", decoded.Iterations, m.Iterations)
+	}
+	if decoded.NumCPU != m.NumCPU {
+		t.Errorf("NumCPU = %d, want %d", decoded.NumCPU, m.NumCPU)
+	}
+	if decoded.Nproc != m.Nproc {
+		t.Errorf("Nproc = %d, want %d", decoded.Nproc, m.Nproc)
 	}
 	if len(decoded.Benchmarks) != len(m.Benchmarks) {
 		t.Errorf("Benchmarks len = %d, want %d", len(decoded.Benchmarks), len(m.Benchmarks))

@@ -341,6 +341,9 @@ Phase 7 (Hugo site templates) is not yet implemented.
 - **Complete replacement per run key**: re-running a benchmark at the
   same `machine/allocator/commit` replaces that directory as a full
   snapshot, not an append.
+- **glibc baseline is intentionally mutable**: glibc uses commit key
+  `system` (directory `data/<machine>/glibc/system/`) and is replaced
+  in place on rerun.
 - **All-or-nothing writes**: write run output to a temporary directory
   first; only publish to `data/` after the run succeeds end-to-end.
   Failed runs must not leave partial `bench.txt` or `metadata.json`
@@ -356,7 +359,10 @@ Phase 7 (Hugo site templates) is not yet implemented.
   the allocator are built, the benchmark run is purely local. No
   external services are contacted.
 - **Fail-fast execution**: benchmark iteration failures and timeouts
-  abort the run immediately, with no automatic retries.
+  abort the run immediately, with no automatic retries. For mesh,
+  MALLOCSTATS failure is also fatal.
+- **Strict site ingestion**: `cmd/site generate` hard-fails on
+  incomplete run directories and metadata/path mismatches.
 - **Deterministic output**: given the same input data, `cmd/site`
   produces byte-identical `benchmarks.json`. This prevents unnecessary
   git diffs.

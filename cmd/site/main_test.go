@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -224,6 +226,60 @@ func TestGenerate(t *testing.T) {
 			t.Fatalf("remaining commit = %q, want %q", commits[0].SHA, "live111")
 		}
 	})
+
+	t.Run("fails on incomplete run directory missing bench.txt", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		setupTestData(t, repoRoot)
+
+		benchPath := filepath.Join(repoRoot, "data", "test-machine", "mesh", "abc123", "bench.txt")
+		if err := os.Remove(benchPath); err != nil {
+			t.Fatalf("removing bench.txt: %v", err)
+		}
+
+		_, err := generate(repoRoot)
+		if err == nil {
+			t.Fatal("generate() expected error for incomplete run directory")
+		}
+		if !strings.Contains(err.Error(), "incomplete run directory") {
+			t.Fatalf("error = %v, want incomplete run directory message", err)
+		}
+	})
+
+	t.Run("fails on metadata path mismatch", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		setupTestData(t, repoRoot)
+
+		metaPath := filepath.Join(repoRoot, "data", "test-machine", "mesh", "abc123", "metadata.json")
+		meta := `{
+  "machine_id": "other-machine",
+  "cpu": "Test CPU",
+  "arch": "amd64",
+  "kernel": "6.1.0",
+  "hostname": "testhost",
+  "ram_gb": 64,
+  "allocator": "mesh",
+  "commit": "abc123",
+  "commit_date": "2024-03-15T10:00:00Z",
+  "date": "2024-03-15T12:00:00Z",
+  "iterations": 10,
+  "cpu_governor": "performance",
+  "turbo_boost": false,
+  "aslr": false,
+  "benchmarks": ["cfrac"]
+}
+`
+		if err := os.WriteFile(metaPath, []byte(meta), 0o644); err != nil {
+			t.Fatalf("writing mismatched metadata: %v", err)
+		}
+
+		_, err := generate(repoRoot)
+		if err == nil {
+			t.Fatal("generate() expected error for metadata mismatch")
+		}
+		if !strings.Contains(err.Error(), "metadata mismatch") {
+			t.Fatalf("error = %v, want metadata mismatch message", err)
+		}
+	})
 }
 
 func setupTestData(t *testing.T, repoRoot string) {
@@ -278,5 +334,29 @@ BenchmarkCfrac 1 500000000 ns/op 10240 rss-bytes 400000000 user-ns/op 50000000 s
 `
 	if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(metadata), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHeadTemplateUsesLocalChartAssets(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+	headPath := filepath.Join(repoRoot, "site", "layouts", "partials", "head.html")
+
+	data, err := os.ReadFile(headPath)
+	if err != nil {
+		t.Fatalf("reading %s: %v", headPath, err)
+	}
+	content := string(data)
+	if strings.Contains(content, "https://cdn.jsdelivr.net/") {
+		t.Fatalf("head template should not load chart dependencies from CDN: %s", headPath)
+	}
+	if !strings.Contains(content, "vendor/chart.umd.min.js") {
+		t.Fatalf("head template missing local Chart.js asset include: %s", headPath)
+	}
+	if !strings.Contains(content, "vendor/chartjs-adapter-date-fns.bundle.min.js") {
+		t.Fatalf("head template missing local date adapter asset include: %s", headPath)
 	}
 }

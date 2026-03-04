@@ -167,3 +167,53 @@ func TestMeshBuilderWorktreeContextCanceled(t *testing.T) {
 		t.Fatal("createWorktree with canceled context should return error")
 	}
 }
+
+func TestMeshBuilderFindBazelPrefersWorktreeWrapper(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	worktree := filepath.Join(root, "worktree")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	parentBazel := filepath.Join(parent, "bazel")
+	worktreeBazelisk := filepath.Join(worktree, "bazelisk")
+	if err := os.WriteFile(parentBazel, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(worktreeBazelisk, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewMeshBuilder(parent)
+	got := b.findBazel(worktree)
+	if got != worktreeBazelisk {
+		t.Fatalf("findBazel() = %q, want %q", got, worktreeBazelisk)
+	}
+}
+
+func TestMeshBuilderFindBazelDoesNotFallBackToParentCheckout(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	worktree := filepath.Join(root, "worktree")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	parentBazel := filepath.Join(parent, "bazel")
+	if err := os.WriteFile(parentBazel, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewMeshBuilder(parent)
+	got := b.findBazel(worktree)
+	if got != "bazel" {
+		t.Fatalf("findBazel() = %q, want bazel", got)
+	}
+}

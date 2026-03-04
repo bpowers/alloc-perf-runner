@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -33,7 +34,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx := context.Background()
+	ctx, stop := newSignalContext()
+	defer stop()
 	var err error
 
 	switch os.Args[1] {
@@ -175,8 +177,11 @@ func cmdRun(ctx context.Context, args []string) error {
 		suite = bench.MeshSuite()
 	}
 
-	if flags.benchmarks != "" {
-		names := strings.Split(flags.benchmarks, ",")
+	names, err := normalizeBenchmarkNames(flags.benchmarks)
+	if err != nil {
+		return err
+	}
+	if len(names) > 0 {
 		suite, err = bench.FilterBenchmarks(suite, names)
 		if err != nil {
 			return err
@@ -184,6 +189,10 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 
 	benchDir := filepath.Join(repoRoot, "_build", "mimalloc-bench")
+	benchProvenance, err := bench.ReadBuildProvenance(benchDir)
+	if err != nil {
+		return fmt.Errorf("reading mimalloc-bench build provenance: %w (run 'go run ./cmd/runner setup')", err)
+	}
 
 	runCfg := bench.RunConfig{
 		BenchDir:  benchDir,
@@ -227,6 +236,9 @@ func cmdRun(ctx context.Context, args []string) error {
 			if err != nil {
 				return fmt.Errorf("benchmark %s iteration %d: %w", b.Name, iter+1, err)
 			}
+			if err := bench.ValidateIterationOutput(b, iterResult); err != nil {
+				return fmt.Errorf("benchmark %s iteration %d: %w", b.Name, iter+1, err)
+			}
 
 			timing, err := collect.ParseTimeOutput(iterResult.TimeOutput)
 			if err != nil {
@@ -263,8 +275,8 @@ func cmdRun(ctx context.Context, args []string) error {
 		commitID = "system"
 	}
 
-	provenance := collectRunProvenance(ctx, repoRoot, flags.allocator, result.BuildConfig)
-	meta := buildRunMetadata(machineID, flags.allocator, commitID, result.CommitDate, time.Now().UTC(), flags.iterations, benchNames, info, settings, provenance)
+	provenance := collectRunProvenance(ctx, repoRoot, flags.allocator, result.BuildConfig, benchProvenance.MimallocBenchCommit)
+	meta := buildRunMetadata(machineID, flags.allocator, commitID, result.CommitDate, time.Now().UTC(), flags.iterations, runCfg.Nproc, benchNames, info, settings, provenance)
 
 	metaFile, err := os.Create(filepath.Join(staging, "metadata.json"))
 	if err != nil {
@@ -278,7 +290,7 @@ func cmdRun(ctx context.Context, args []string) error {
 
 	if flags.allocator == "mesh" {
 		if err := runMallocStats(ctx, staging, runCfg, suite); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: MALLOCSTATS run failed: %v\n", err)
+			return fmt.Errorf("MALLOCSTATS run failed: %w", err)
 		}
 	}
 
@@ -324,8 +336,14 @@ func runMallocStats(ctx context.Context, staging string, cfg bench.RunConfig, su
 	statsCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	tmpDir, err := os.MkdirTemp("", "mallocstats-run-*")
+	if err != nil {
+		return fmt.Errorf("creating temp dir for MALLOCSTATS run: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
 	cmd := exec.Command(allArgs[0], allArgs[1:]...)
-	cmd.Dir = os.TempDir()
+	cmd.Dir = tmpDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	cmd.Env = bench.BuildEnv(cfg.SharedLib, map[string]string{"MALLOCSTATS": "1"})
@@ -509,10 +527,11 @@ type runProvenance struct {
 
 const provenanceCommandTimeout = 5 * time.Second
 
-func collectRunProvenance(ctx context.Context, repoRoot, allocator, buildConfig string) *runProvenance {
+func collectRunProvenance(ctx context.Context, repoRoot, allocator, buildConfig, mimallocBenchCommit string) *runProvenance {
 	p := &runProvenance{
-		GoVersion:   runtime.Version(),
-		BuildConfig: buildConfig,
+		GoVersion:           runtime.Version(),
+		BuildConfig:         buildConfig,
+		MimallocBenchCommit: strings.TrimSpace(mimallocBenchCommit),
 	}
 
 	if commit, err := gitRevParse(ctx, repoRoot, "HEAD"); err == nil {
@@ -521,10 +540,6 @@ func collectRunProvenance(ctx context.Context, repoRoot, allocator, buildConfig 
 	if dirty, err := gitDirty(ctx, repoRoot); err == nil {
 		p.RunnerDirty = dirty
 	}
-	if commit, err := gitRevParse(ctx, filepath.Join(repoRoot, "third_party", "mimalloc-bench"), "HEAD"); err == nil {
-		p.MimallocBenchCommit = commit
-	}
-
 	p.Compiler = detectCompilerVersion(ctx)
 
 	if version, err := commandVersionLine(ctx, "", "cmake", "--version"); err == nil {
@@ -620,7 +635,7 @@ func commandOutput(ctx context.Context, dir, name string, args ...string) ([]byt
 	return out, nil
 }
 
-func buildRunMetadata(machineID, allocator, commitID string, commitDate, runDate time.Time, iterations int, benchNames []string, info *machine.Info, settings *machine.Settings, provenance *runProvenance) *collect.Metadata {
+func buildRunMetadata(machineID, allocator, commitID string, commitDate, runDate time.Time, iterations, nproc int, benchNames []string, info *machine.Info, settings *machine.Settings, provenance *runProvenance) *collect.Metadata {
 	meta := &collect.Metadata{
 		MachineID:   machineID,
 		CPU:         info.CPU,
@@ -628,6 +643,8 @@ func buildRunMetadata(machineID, allocator, commitID string, commitDate, runDate
 		Kernel:      info.Kernel,
 		Hostname:    info.Hostname,
 		RAMGB:       info.RAMGB,
+		NumCPU:      info.NumCPU,
+		Nproc:       nproc,
 		Allocator:   allocator,
 		Commit:      commitID,
 		CommitDate:  formatCommitDate(commitDate),
@@ -652,6 +669,31 @@ func buildRunMetadata(machineID, allocator, commitID string, commitDate, runDate
 	return meta
 }
 
+func normalizeBenchmarkNames(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+
+	parts := strings.Split(raw, ",")
+	names := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("--benchmarks must include at least one non-empty benchmark name")
+	}
+	return names, nil
+}
+
 func mustGetwd() string {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -659,4 +701,8 @@ func mustGetwd() string {
 		os.Exit(1)
 	}
 	return dir
+}
+
+func newSignalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }

@@ -40,7 +40,7 @@ func (b *MeshBuilder) Build(ctx context.Context, ref string) (*BuildResult, erro
 		return nil, err
 	}
 
-	bazel := b.findBazel()
+	bazel := b.findBazel(worktreeDir)
 
 	if err := b.bazelBuild(ctx, bazel, worktreeDir, "//src:libmesh.so"); err != nil {
 		cleanupWorktree()
@@ -126,9 +126,9 @@ func (b *MeshBuilder) createWorktree(ctx context.Context, sha string) (string, f
 	return dir, cleanup, nil
 }
 
-func (b *MeshBuilder) findBazel() string {
+func (b *MeshBuilder) findBazel(worktreeDir string) string {
 	for _, name := range []string{"bazelisk", "bazel"} {
-		candidate := filepath.Join(b.meshDir, name)
+		candidate := filepath.Join(worktreeDir, name)
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate
 		}

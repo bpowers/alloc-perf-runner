@@ -12,6 +12,8 @@ type Metadata struct {
 	Kernel              string   `json:"kernel"`
 	Hostname            string   `json:"hostname"`
 	RAMGB               int      `json:"ram_gb"`
+	NumCPU              int      `json:"num_cpu"`
+	Nproc               int      `json:"nproc"`
 	Allocator           string   `json:"allocator"`
 	Commit              string   `json:"commit"`
 	CommitDate          string   `json:"commit_date"`

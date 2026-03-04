@@ -122,10 +122,16 @@ func generate(repoRoot string) (string, error) {
 				benchPath := filepath.Join(commitDir, "bench.txt")
 
 				if _, err := os.Stat(metaPath); err != nil {
-					continue
+					if os.IsNotExist(err) {
+						return "", fmt.Errorf("incomplete run directory %s: missing metadata.json", commitDir)
+					}
+					return "", fmt.Errorf("stating %s: %w", metaPath, err)
 				}
 				if _, err := os.Stat(benchPath); err != nil {
-					continue
+					if os.IsNotExist(err) {
+						return "", fmt.Errorf("incomplete run directory %s: missing bench.txt", commitDir)
+					}
+					return "", fmt.Errorf("stating %s: %w", benchPath, err)
 				}
 
 				metaData, err := os.ReadFile(metaPath)
@@ -136,6 +142,9 @@ func generate(repoRoot string) (string, error) {
 				var meta metadataFile
 				if err := json.Unmarshal(metaData, &meta); err != nil {
 					return "", fmt.Errorf("parsing %s: %w", metaPath, err)
+				}
+				if err := validateMetadataPath(metaPath, meta, machineID, allocator, commitEntry.Name()); err != nil {
+					return "", err
 				}
 				commitTime, err := effectiveCommitTime(metaPath, meta)
 				if err != nil {
@@ -238,6 +247,20 @@ func effectiveCommitTime(metaPath string, meta metadataFile) (time.Time, error) 
 		return time.Time{}, fmt.Errorf("parsing timestamp %q in %s: %w", raw, metaPath, err)
 	}
 	return t.UTC(), nil
+}
+
+func validateMetadataPath(metaPath string, meta metadataFile, machineID, allocator, commitDir string) error {
+	metaMachine := strings.TrimSpace(meta.MachineID)
+	metaAllocator := strings.TrimSpace(meta.Allocator)
+	metaCommit := strings.TrimSpace(meta.Commit)
+
+	if metaMachine == "" || metaAllocator == "" || metaCommit == "" {
+		return fmt.Errorf("%s: metadata mismatch: machine_id/allocator/commit must be non-empty", metaPath)
+	}
+	if metaMachine != machineID || metaAllocator != allocator || metaCommit != commitDir {
+		return fmt.Errorf("%s: metadata mismatch: path is %s/%s/%s but metadata is %s/%s/%s", metaPath, machineID, allocator, commitDir, metaMachine, metaAllocator, metaCommit)
+	}
+	return nil
 }
 
 func marshalDeterministic(data *SiteData) (string, error) {

@@ -11,6 +11,7 @@ type Benchmark struct {
 	Args              func(nproc int) []string
 	StdinFile         string
 	AllocatorSpecific bool
+	Validate          func(iter *IterationResult) error
 }
 
 func itoa(n int) string {
@@ -69,7 +70,9 @@ var allBenchmarks = []Benchmark{
 	{
 		Name:       "rptest",
 		Executable: "rptest",
-		Args:       func(nproc int) []string { return []string{itoa(nproc), "0", "1", "2", "500", "1000", "100", "8", "16000"} },
+		Args: func(nproc int) []string {
+			return []string{itoa(nproc), "0", "1", "2", "500", "1000", "100", "8", "16000"}
+		},
 	},
 	{
 		Name:       "sh6bench",

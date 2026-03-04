@@ -3,5 +3,5 @@
 <title>{{ if .IsHome }}{{ .Site.Title }}{{ else }}{{ .Title }} - {{ .Site.Title }}{{ end }}</title>
 <meta name="description" content="{{ .Site.Params.description }}">
 <link rel="stylesheet" href="{{ "css/style.css" | relURL }}">
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns"></script>
+<script src="{{ "vendor/chart.umd.min.js" | relURL }}"></script>
+<script src="{{ "vendor/chartjs-adapter-date-fns.bundle.min.js" | relURL }}"></script>
