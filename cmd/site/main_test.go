@@ -195,6 +195,35 @@ func TestGenerate(t *testing.T) {
 			t.Errorf("commit date = %q, want run date fallback", commits[0].Date)
 		}
 	})
+
+	t.Run("ignores backup directories ending in .old", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		setupTestDataWithDate(t, repoRoot, "mesh", "live111", "2024-03-15T10:00:00Z")
+		setupTestDataWithDate(t, repoRoot, "mesh", "stale222", "2024-02-15T10:00:00Z")
+
+		staleDir := filepath.Join(repoRoot, "data", "test-machine", "mesh", "stale222")
+		if err := os.Rename(staleDir, staleDir+".old"); err != nil {
+			t.Fatalf("renaming stale directory to .old: %v", err)
+		}
+
+		out, err := generate(repoRoot)
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+
+		var result SiteData
+		if err := json.Unmarshal([]byte(out), &result); err != nil {
+			t.Fatalf("parsing output JSON: %v", err)
+		}
+
+		commits := result.Machines["test-machine"].Allocators["mesh"].Commits
+		if len(commits) != 1 {
+			t.Fatalf("expected 1 commit after filtering .old dir, got %d", len(commits))
+		}
+		if commits[0].SHA != "live111" {
+			t.Fatalf("remaining commit = %q, want %q", commits[0].SHA, "live111")
+		}
+	})
 }
 
 func setupTestData(t *testing.T, repoRoot string) {

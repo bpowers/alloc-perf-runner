@@ -113,6 +113,9 @@ func generate(repoRoot string) (string, error) {
 				if !commitEntry.IsDir() {
 					continue
 				}
+				if shouldSkipCommitDir(commitEntry.Name()) {
+					continue
+				}
 				commitDir := filepath.Join(dataDir, machineID, allocator, commitEntry.Name())
 
 				metaPath := filepath.Join(commitDir, "metadata.json")
@@ -184,6 +187,10 @@ func generate(repoRoot string) (string, error) {
 	}
 
 	return marshalDeterministic(result)
+}
+
+func shouldSkipCommitDir(name string) bool {
+	return strings.HasSuffix(name, ".old")
 }
 
 type benchResult struct {

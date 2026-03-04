@@ -69,6 +69,7 @@ func (b *MeshBuilder) Build(ctx context.Context, ref string) (*BuildResult, erro
 		ExtraBinaries: map[string]string{"fragmenter": fragPath},
 		CommitSHA:     sha,
 		CommitDate:    date,
+		BuildConfig:   "bazel build -c opt //src:libmesh.so //src:fragmenter",
 		Cleanup:       cleanupWorktree,
 	}, nil
 }

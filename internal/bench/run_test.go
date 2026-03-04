@@ -1,9 +1,17 @@
 package bench
 
 import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestBuildArgs(t *testing.T) {
@@ -171,4 +179,62 @@ func TestExtractTimeOutput(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunCommandWithTimeoutKillsProcessGroup(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	cmd := exec.Command("/bin/sh", "-c", `sleep 30 & echo $! > "$1"; wait`, "sh", pidFile)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	err := runCommandWithTimeout(ctx, cmd, 100*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runCommandWithTimeout() error = %v, want context deadline exceeded", err)
+	}
+
+	childPID, err := waitForPIDFile(pidFile, time.Second)
+	if err != nil {
+		t.Fatalf("waiting for child pid: %v", err)
+	}
+
+	if err := waitForProcessExit(childPID, 2*time.Second); err != nil {
+		t.Fatalf("timed-out command left child process running (pid=%d): %v", childPID, err)
+	}
+}
+
+func waitForPIDFile(path string, timeout time.Duration) (int, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data)))
+			if parseErr != nil {
+				return 0, parseErr
+			}
+			return pid, nil
+		}
+		if !os.IsNotExist(err) {
+			return 0, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return 0, errors.New("pid file not written before timeout")
+}
+
+func waitForProcessExit(pid int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !processExists(pid) {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return errors.New("process is still alive")
+}
+
+func processExists(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }

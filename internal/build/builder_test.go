@@ -30,6 +30,9 @@ func TestGlibcBuilderBuild(t *testing.T) {
 	if !result.CommitDate.IsZero() {
 		t.Errorf("CommitDate = %v, want zero", result.CommitDate)
 	}
+	if result.BuildConfig != "system allocator (no build)" {
+		t.Errorf("BuildConfig = %q, want %q", result.BuildConfig, "system allocator (no build)")
+	}
 	if result.Cleanup == nil {
 		t.Fatal("Cleanup should not be nil")
 	}

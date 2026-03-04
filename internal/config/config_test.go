@@ -40,6 +40,22 @@ func TestLoadMissingID(t *testing.T) {
 	}
 }
 
+func TestLoadInvalidID(t *testing.T) {
+	dir := t.TempDir()
+	err := os.WriteFile(filepath.Join(dir, "runner.toml"), []byte(`
+[machine]
+id = "../escape"
+`), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = Load(dir)
+	if err == nil {
+		t.Fatal("expected error for invalid machine ID")
+	}
+}
+
 func TestLoadMissingFile(t *testing.T) {
 	dir := t.TempDir()
 	_, err := Load(dir)
@@ -66,5 +82,35 @@ func TestFindRepoRootWithGitFile(t *testing.T) {
 	}
 	if got != root {
 		t.Fatalf("FindRepoRoot() = %q, want %q", got, root)
+	}
+}
+
+func TestValidateMachineID(t *testing.T) {
+	valid := []string{
+		"ryzen-9950x",
+		"bench01",
+		"a_b.c-d",
+		"A1",
+	}
+	for _, id := range valid {
+		if err := ValidateMachineID(id); err != nil {
+			t.Fatalf("ValidateMachineID(%q) unexpected error: %v", id, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		".",
+		"..",
+		"../escape",
+		"foo/../bar",
+		"foo\\bar",
+		" space",
+		"-starts-with-dash",
+	}
+	for _, id := range invalid {
+		if err := ValidateMachineID(id); err == nil {
+			t.Fatalf("ValidateMachineID(%q) expected error", id)
+		}
 	}
 }

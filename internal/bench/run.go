@@ -3,12 +3,14 @@ package bench
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -28,6 +30,7 @@ type IterationResult struct {
 }
 
 const timeFormat = "%e %M %U %S %F %R"
+const processTerminationGrace = 2 * time.Second
 
 func RunIteration(ctx context.Context, cfg RunConfig, bench Benchmark) (*IterationResult, error) {
 	executable := filepath.Join(cfg.BenchDir, bench.Executable)
@@ -36,7 +39,8 @@ func RunIteration(ctx context.Context, cfg RunConfig, bench Benchmark) (*Iterati
 	cmdCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "/usr/bin/time", args...)
+	cmd := exec.Command("/usr/bin/time", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	tmpDir, err := os.MkdirTemp("", "bench-run-*")
 	if err != nil {
@@ -61,9 +65,12 @@ func RunIteration(ctx context.Context, cfg RunConfig, bench Benchmark) (*Iterati
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
-		if cmdCtx.Err() == context.DeadlineExceeded {
+	if err := runCommandWithTimeout(cmdCtx, cmd, processTerminationGrace); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf("benchmark %s timed out after %s", bench.Name, cfg.Timeout)
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, fmt.Errorf("benchmark %s canceled: %w", bench.Name, err)
 		}
 		return nil, fmt.Errorf("running benchmark %s: %w\nstderr: %s", bench.Name, err, stderr.String())
 	}
@@ -79,6 +86,49 @@ func RunIteration(ctx context.Context, cfg RunConfig, bench Benchmark) (*Iterati
 		Stdout:        stdout.Bytes(),
 		Stderr:        []byte(benchStderr),
 	}, nil
+}
+
+func runCommandWithTimeout(ctx context.Context, cmd *exec.Cmd, gracePeriod time.Duration) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		terminateProcessGroup(cmd.Process.Pid, done, gracePeriod)
+		return ctx.Err()
+	}
+}
+
+func terminateProcessGroup(pid int, done <-chan error, gracePeriod time.Duration) {
+	target := processGroupTarget(pid)
+	_ = syscall.Kill(target, syscall.SIGTERM)
+
+	timer := time.NewTimer(gracePeriod)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+		_ = syscall.Kill(target, syscall.SIGKILL)
+		<-done
+	}
+}
+
+func processGroupTarget(pid int) int {
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil || pgid <= 0 {
+		return -pid
+	}
+	return -pgid
 }
 
 func buildArgs(cfg RunConfig, bench Benchmark, executable string) []string {

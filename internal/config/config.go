@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 )
@@ -15,6 +17,8 @@ type Config struct {
 type MachineConfig struct {
 	ID string `toml:"id"`
 }
+
+var machineIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func FindRepoRoot(startDir string) (string, error) {
 	dir := startDir
@@ -42,8 +46,24 @@ func Load(repoRoot string) (*Config, error) {
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	if cfg.Machine.ID == "" {
-		return nil, fmt.Errorf("%s: machine.id is required", path)
+	if err := ValidateMachineID(cfg.Machine.ID); err != nil {
+		return nil, fmt.Errorf("%s: invalid machine.id %q: %w", path, cfg.Machine.ID, err)
 	}
 	return &cfg, nil
+}
+
+func ValidateMachineID(id string) error {
+	if id == "" {
+		return fmt.Errorf("value is empty")
+	}
+	if strings.ContainsAny(id, `/\`) {
+		return fmt.Errorf("must not contain path separators")
+	}
+	if id == "." || id == ".." || strings.Contains(id, "..") {
+		return fmt.Errorf("must not contain dot path segments")
+	}
+	if !machineIDPattern.MatchString(id) {
+		return fmt.Errorf("must match %s", machineIDPattern.String())
+	}
+	return nil
 }

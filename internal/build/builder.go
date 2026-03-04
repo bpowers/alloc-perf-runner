@@ -15,5 +15,6 @@ type BuildResult struct {
 	ExtraBinaries map[string]string
 	CommitSHA     string
 	CommitDate    time.Time
+	BuildConfig   string
 	Cleanup       func()
 }

@@ -268,6 +268,45 @@ func TestParseRunFlags(t *testing.T) {
 			t.Fatal("expected error for --bench-timeout=0s")
 		}
 	})
+
+	t.Run("rejects invalid machine-id override", func(t *testing.T) {
+		_, err := parseRunFlags([]string{"--allocator", "mesh", "--machine-id", "../escape"})
+		if err == nil {
+			t.Fatal("expected error for invalid --machine-id")
+		}
+	})
+}
+
+func TestMallocStatsTimeout(t *testing.T) {
+	tests := []struct {
+		name         string
+		benchTimeout time.Duration
+		want         time.Duration
+	}{
+		{
+			name:         "default bench timeout uses minimum",
+			benchTimeout: 10 * time.Minute,
+			want:         time.Hour,
+		},
+		{
+			name:         "larger bench timeout scales by factor",
+			benchTimeout: 25 * time.Minute,
+			want:         75 * time.Minute,
+		},
+		{
+			name:         "very small timeout still uses minimum",
+			benchTimeout: time.Second,
+			want:         time.Hour,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mallocStatsTimeout(tt.benchTimeout); got != tt.want {
+				t.Fatalf("mallocStatsTimeout(%s) = %s, want %s", tt.benchTimeout, got, tt.want)
+			}
+		})
+	}
 }
 
 func TestBuildRunMetadataUsesObservedSettings(t *testing.T) {
@@ -283,28 +322,48 @@ func TestBuildRunMetadataUsesObservedSettings(t *testing.T) {
 		TurboBoost:  true,
 		ASLR:        true,
 	}
+	provenance := &runProvenance{
+		GoVersion:           "go1.25.1",
+		RunnerCommit:        "runnerdeadbeef",
+		RunnerDirty:         true,
+		MimallocBenchCommit: "benchcafebabe",
+		Compiler:            "gcc (GCC) 14.2.1",
+		BazelVersion:        "bazel 7.4.1",
+		CMakeVersion:        "cmake version 3.30.1",
+		GNUTimeVersion:      "time (GNU Time) 1.9",
+		BuildConfig:         "bazel build -c opt //src:libmesh.so //src:fragmenter",
+	}
 
 	benchmarks := []string{"cfrac", "malloc-large"}
 	commitDate := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	runDate := time.Date(2026, 1, 3, 4, 5, 6, 0, time.UTC)
 
-	got := buildRunMetadata("machine-a", "mesh", "deadbeef", commitDate, runDate, 7, benchmarks, info, settings)
+	got := buildRunMetadata("machine-a", "mesh", "deadbeef", commitDate, runDate, 7, benchmarks, info, settings, provenance)
 	want := &collect.Metadata{
-		MachineID:   "machine-a",
-		CPU:         "Test CPU",
-		Arch:        "amd64",
-		Kernel:      "6.0.0-test",
-		Hostname:    "perfbox",
-		RAMGB:       32,
-		Allocator:   "mesh",
-		Commit:      "deadbeef",
-		CommitDate:  "2026-01-02T03:04:05Z",
-		Date:        "2026-01-03T04:05:06Z",
-		Iterations:  7,
-		CPUGovernor: "powersave",
-		TurboBoost:  true,
-		ASLR:        true,
-		Benchmarks:  []string{"cfrac", "malloc-large"},
+		MachineID:           "machine-a",
+		CPU:                 "Test CPU",
+		Arch:                "amd64",
+		Kernel:              "6.0.0-test",
+		Hostname:            "perfbox",
+		RAMGB:               32,
+		Allocator:           "mesh",
+		Commit:              "deadbeef",
+		CommitDate:          "2026-01-02T03:04:05Z",
+		Date:                "2026-01-03T04:05:06Z",
+		Iterations:          7,
+		CPUGovernor:         "powersave",
+		TurboBoost:          true,
+		ASLR:                true,
+		GoVersion:           "go1.25.1",
+		RunnerCommit:        "runnerdeadbeef",
+		RunnerDirty:         true,
+		MimallocBenchCommit: "benchcafebabe",
+		Compiler:            "gcc (GCC) 14.2.1",
+		BazelVersion:        "bazel 7.4.1",
+		CMakeVersion:        "cmake version 3.30.1",
+		GNUTimeVersion:      "time (GNU Time) 1.9",
+		BuildConfig:         "bazel build -c opt //src:libmesh.so //src:fragmenter",
+		Benchmarks:          []string{"cfrac", "malloc-large"},
 	}
 
 	if !reflect.DeepEqual(got, want) {

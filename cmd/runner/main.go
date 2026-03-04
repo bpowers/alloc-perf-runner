@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -18,6 +19,12 @@ import (
 	"github.com/bpowers/alloc-perf-runner/internal/collect"
 	"github.com/bpowers/alloc-perf-runner/internal/config"
 	"github.com/bpowers/alloc-perf-runner/internal/machine"
+)
+
+const (
+	commandTerminationGrace  = 2 * time.Second
+	mallocStatsTimeoutFactor = 3
+	mallocStatsTimeoutMin    = time.Hour
 )
 
 func main() {
@@ -102,6 +109,11 @@ func parseRunFlags(args []string) (*runFlags, error) {
 	if f.benchTimeout <= 0 {
 		return nil, fmt.Errorf("--bench-timeout must be > 0 (got %s)", f.benchTimeout)
 	}
+	if f.machineID != "" {
+		if err := config.ValidateMachineID(f.machineID); err != nil {
+			return nil, fmt.Errorf("invalid --machine-id %q: %w", f.machineID, err)
+		}
+	}
 	return f, nil
 }
 
@@ -123,6 +135,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	machineID := cfg.Machine.ID
 	if flags.machineID != "" {
 		machineID = flags.machineID
+	}
+	if err := config.ValidateMachineID(machineID); err != nil {
+		return fmt.Errorf("invalid machine ID %q: %w", machineID, err)
 	}
 
 	if err := machine.ValidateErr("/"); err != nil {
@@ -248,7 +263,8 @@ func cmdRun(ctx context.Context, args []string) error {
 		commitID = "system"
 	}
 
-	meta := buildRunMetadata(machineID, flags.allocator, commitID, result.CommitDate, time.Now().UTC(), flags.iterations, benchNames, info, settings)
+	provenance := collectRunProvenance(ctx, repoRoot, flags.allocator, result.BuildConfig)
+	meta := buildRunMetadata(machineID, flags.allocator, commitID, result.CommitDate, time.Now().UTC(), flags.iterations, benchNames, info, settings, provenance)
 
 	metaFile, err := os.Create(filepath.Join(staging, "metadata.json"))
 	if err != nil {
@@ -304,8 +320,13 @@ func runMallocStats(ctx context.Context, staging string, cfg bench.RunConfig, su
 	}
 
 	allArgs := append([]string{executable}, resolvedArgs...)
-	cmd := exec.CommandContext(ctx, allArgs[0], allArgs[1:]...)
+	timeout := mallocStatsTimeout(cfg.Timeout)
+	statsCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.Command(allArgs[0], allArgs[1:]...)
 	cmd.Dir = os.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	cmd.Env = bench.BuildEnv(cfg.SharedLib, map[string]string{"MALLOCSTATS": "1"})
 
@@ -318,12 +339,73 @@ func runMallocStats(ctx context.Context, staging string, cfg bench.RunConfig, su
 		cmd.Stdin = f
 	}
 
-	output, err := cmd.CombinedOutput()
+	output, err := runCombinedOutputWithTimeout(statsCtx, cmd, commandTerminationGrace)
 	if err != nil {
-		return err
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("MALLOCSTATS run timed out after %s", timeout)
+		}
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("MALLOCSTATS run canceled: %w", err)
+		}
+		return fmt.Errorf("running MALLOCSTATS benchmark %s: %w\noutput: %s", statsBench.Name, err, string(output))
 	}
 
 	return os.WriteFile(filepath.Join(staging, "mallocstats.txt"), output, 0o644)
+}
+
+func mallocStatsTimeout(benchTimeout time.Duration) time.Duration {
+	timeout := benchTimeout * mallocStatsTimeoutFactor
+	if timeout < mallocStatsTimeoutMin {
+		return mallocStatsTimeoutMin
+	}
+	return timeout
+}
+
+func runCombinedOutputWithTimeout(ctx context.Context, cmd *exec.Cmd, gracePeriod time.Duration) ([]byte, error) {
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-done:
+		return output.Bytes(), err
+	case <-ctx.Done():
+		terminateProcessGroup(cmd.Process.Pid, done, gracePeriod)
+		return output.Bytes(), ctx.Err()
+	}
+}
+
+func terminateProcessGroup(pid int, done <-chan error, gracePeriod time.Duration) {
+	target := processGroupTarget(pid)
+	_ = syscall.Kill(target, syscall.SIGTERM)
+
+	timer := time.NewTimer(gracePeriod)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+		_ = syscall.Kill(target, syscall.SIGKILL)
+		<-done
+	}
+}
+
+func processGroupTarget(pid int) int {
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil || pgid <= 0 {
+		return -pid
+	}
+	return -pgid
 }
 
 func createBuilder(allocator, repoRoot string) (build.Builder, error) {
@@ -413,8 +495,133 @@ func formatCommitDate(t time.Time) string {
 	return t.Format(time.RFC3339)
 }
 
-func buildRunMetadata(machineID, allocator, commitID string, commitDate, runDate time.Time, iterations int, benchNames []string, info *machine.Info, settings *machine.Settings) *collect.Metadata {
-	return &collect.Metadata{
+type runProvenance struct {
+	GoVersion           string
+	RunnerCommit        string
+	RunnerDirty         bool
+	MimallocBenchCommit string
+	Compiler            string
+	BazelVersion        string
+	CMakeVersion        string
+	GNUTimeVersion      string
+	BuildConfig         string
+}
+
+const provenanceCommandTimeout = 5 * time.Second
+
+func collectRunProvenance(ctx context.Context, repoRoot, allocator, buildConfig string) *runProvenance {
+	p := &runProvenance{
+		GoVersion:   runtime.Version(),
+		BuildConfig: buildConfig,
+	}
+
+	if commit, err := gitRevParse(ctx, repoRoot, "HEAD"); err == nil {
+		p.RunnerCommit = commit
+	}
+	if dirty, err := gitDirty(ctx, repoRoot); err == nil {
+		p.RunnerDirty = dirty
+	}
+	if commit, err := gitRevParse(ctx, filepath.Join(repoRoot, "third_party", "mimalloc-bench"), "HEAD"); err == nil {
+		p.MimallocBenchCommit = commit
+	}
+
+	p.Compiler = detectCompilerVersion(ctx)
+
+	if version, err := commandVersionLine(ctx, "", "cmake", "--version"); err == nil {
+		p.CMakeVersion = version
+	}
+	if version, err := commandVersionLine(ctx, "", "/usr/bin/time", "--version"); err == nil {
+		p.GNUTimeVersion = version
+	}
+	if allocator == "mesh" {
+		p.BazelVersion = detectBazelVersion(ctx, filepath.Join(repoRoot, "mesh"))
+	}
+
+	return p
+}
+
+func gitRevParse(ctx context.Context, repoDir, ref string) (string, error) {
+	out, err := commandOutput(ctx, "", "git", "-C", repoDir, "rev-parse", ref)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func gitDirty(ctx context.Context, repoDir string) (bool, error) {
+	out, err := commandOutput(ctx, "", "git", "-C", repoDir, "status", "--porcelain")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}
+
+func detectCompilerVersion(ctx context.Context) string {
+	for _, compiler := range []string{"cc", "gcc", "clang"} {
+		if version, err := commandVersionLine(ctx, "", compiler, "--version"); err == nil {
+			return version
+		}
+	}
+	return ""
+}
+
+func detectBazelVersion(ctx context.Context, meshDir string) string {
+	candidates := []string{
+		filepath.Join(meshDir, "bazelisk"),
+		filepath.Join(meshDir, "bazel"),
+		"bazelisk",
+		"bazel",
+	}
+	for _, candidate := range candidates {
+		if filepath.IsAbs(candidate) {
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+		}
+		if version, err := commandVersionLine(ctx, "", candidate, "--version"); err == nil {
+			return version
+		}
+	}
+	return ""
+}
+
+func commandVersionLine(ctx context.Context, dir, name string, args ...string) (string, error) {
+	out, err := commandOutput(ctx, dir, name, args...)
+	if err != nil {
+		return "", err
+	}
+
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			return trimmed, nil
+		}
+	}
+	return "", fmt.Errorf("command %s produced empty output", name)
+}
+
+func commandOutput(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, provenanceCommandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if cmdCtx.Err() != nil {
+			return nil, cmdCtx.Err()
+		}
+		return nil, fmt.Errorf("running %s %s: %w (%s)", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return out, nil
+}
+
+func buildRunMetadata(machineID, allocator, commitID string, commitDate, runDate time.Time, iterations int, benchNames []string, info *machine.Info, settings *machine.Settings, provenance *runProvenance) *collect.Metadata {
+	meta := &collect.Metadata{
 		MachineID:   machineID,
 		CPU:         info.CPU,
 		Arch:        info.Arch,
@@ -431,6 +638,18 @@ func buildRunMetadata(machineID, allocator, commitID string, commitDate, runDate
 		ASLR:        settings.ASLR,
 		Benchmarks:  benchNames,
 	}
+	if provenance != nil {
+		meta.GoVersion = provenance.GoVersion
+		meta.RunnerCommit = provenance.RunnerCommit
+		meta.RunnerDirty = provenance.RunnerDirty
+		meta.MimallocBenchCommit = provenance.MimallocBenchCommit
+		meta.Compiler = provenance.Compiler
+		meta.BazelVersion = provenance.BazelVersion
+		meta.CMakeVersion = provenance.CMakeVersion
+		meta.GNUTimeVersion = provenance.GNUTimeVersion
+		meta.BuildConfig = provenance.BuildConfig
+	}
+	return meta
 }
 
 func mustGetwd() string {
