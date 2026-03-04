@@ -142,6 +142,59 @@ func TestGenerate(t *testing.T) {
 			t.Errorf("second commit sha = %q, want %q", commits[1].SHA, "newer222")
 		}
 	})
+
+	t.Run("commits sorted by absolute time across timezones", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		setupTestDataWithDates(t, repoRoot, "mesh", "earlier-local", "2024-01-01T00:30:00+02:00", "2024-01-01T00:30:00+02:00")
+		setupTestDataWithDates(t, repoRoot, "mesh", "later-utc", "2023-12-31T23:00:00Z", "2023-12-31T23:00:00Z")
+
+		out, err := generate(repoRoot)
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+
+		var result SiteData
+		if err := json.Unmarshal([]byte(out), &result); err != nil {
+			t.Fatalf("parsing output JSON: %v", err)
+		}
+
+		commits := result.Machines["test-machine"].Allocators["mesh"].Commits
+		if len(commits) != 2 {
+			t.Fatalf("expected 2 commits, got %d", len(commits))
+		}
+		if commits[0].SHA != "earlier-local" {
+			t.Errorf("first commit sha = %q, want %q", commits[0].SHA, "earlier-local")
+		}
+		if commits[1].SHA != "later-utc" {
+			t.Errorf("second commit sha = %q, want %q", commits[1].SHA, "later-utc")
+		}
+		if commits[0].Date != "2023-12-31T22:30:00Z" {
+			t.Errorf("first commit date = %q, want normalized UTC", commits[0].Date)
+		}
+	})
+
+	t.Run("falls back to run date when commit date is empty", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		setupTestDataWithDates(t, repoRoot, "glibc", "system", "", "2024-03-15T12:00:00Z")
+
+		out, err := generate(repoRoot)
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+
+		var result SiteData
+		if err := json.Unmarshal([]byte(out), &result); err != nil {
+			t.Fatalf("parsing output JSON: %v", err)
+		}
+
+		commits := result.Machines["test-machine"].Allocators["glibc"].Commits
+		if len(commits) != 1 {
+			t.Fatalf("expected 1 commit, got %d", len(commits))
+		}
+		if commits[0].Date != "2024-03-15T12:00:00Z" {
+			t.Errorf("commit date = %q, want run date fallback", commits[0].Date)
+		}
+	})
 }
 
 func setupTestData(t *testing.T, repoRoot string) {
@@ -155,6 +208,11 @@ func setupExtraAllocator(t *testing.T, repoRoot, allocator, sha string) {
 }
 
 func setupTestDataWithDate(t *testing.T, repoRoot, allocator, sha, date string) {
+	t.Helper()
+	setupTestDataWithDates(t, repoRoot, allocator, sha, date, "2024-03-15T12:00:00Z")
+}
+
+func setupTestDataWithDates(t *testing.T, repoRoot, allocator, sha, commitDate, runDate string) {
 	t.Helper()
 	dir := filepath.Join(repoRoot, "data", "test-machine", allocator, sha)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -177,13 +235,13 @@ BenchmarkCfrac 1 500000000 ns/op 10240 rss-bytes 400000000 user-ns/op 50000000 s
   "arch": "amd64",
   "kernel": "6.1.0",
   "hostname": "testhost",
-  "ram_gb": 64,
-  "allocator": "` + allocator + `",
-  "commit": "` + sha + `",
-  "commit_date": "` + date + `",
-  "date": "2024-03-15T12:00:00Z",
-  "iterations": 10,
-  "cpu_governor": "performance",
+	  "ram_gb": 64,
+	  "allocator": "` + allocator + `",
+	  "commit": "` + sha + `",
+	  "commit_date": "` + commitDate + `",
+	  "date": "` + runDate + `",
+	  "iterations": 10,
+	  "cpu_governor": "performance",
   "turbo_boost": false,
   "aslr": false,
   "benchmarks": ["cfrac"]

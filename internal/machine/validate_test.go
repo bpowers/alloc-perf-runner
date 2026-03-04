@@ -165,11 +165,40 @@ func TestValidateNoTurboControl(t *testing.T) {
 	writeSysFile(t, base, "proc/sys/kernel/randomize_va_space", "0\n")
 
 	errs := Validate(base)
-	if len(errs) != 0 {
-		t.Errorf("Validate() returned %d errors, want 0 (no turbo control is not an error):", len(errs))
-		for _, err := range errs {
-			t.Errorf("  %v", err)
+	if len(errs) == 0 {
+		t.Fatal("Validate() returned no errors, want turbo control error")
+	}
+	found := false
+	for _, err := range errs {
+		if strings.Contains(err.Error(), "turbo") || strings.Contains(err.Error(), "boost") {
+			found = true
 		}
+	}
+	if !found {
+		t.Errorf("expected turbo/boost validation error, got: %v", errs)
+	}
+}
+
+func TestValidateChecksAllCPUCores(t *testing.T) {
+	base := t.TempDir()
+	writeSysFile(t, base, "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "performance\n")
+	writeSysFile(t, base, "sys/devices/system/cpu/cpu1/cpufreq/scaling_governor", "powersave\n")
+	writeSysFile(t, base, "sys/devices/system/cpu/cpufreq/boost", "0\n")
+	writeSysFile(t, base, "proc/sys/kernel/randomize_va_space", "0\n")
+
+	errs := Validate(base)
+	if len(errs) == 0 {
+		t.Fatal("Validate() returned no errors, want per-core governor mismatch")
+	}
+	found := false
+	for _, err := range errs {
+		if strings.Contains(err.Error(), "cpu1") && strings.Contains(err.Error(), "powersave") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("expected cpu1 governor mismatch error, got: %v", errs)
 	}
 }
 
@@ -191,5 +220,27 @@ func TestValidateMissingASLRFile(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("expected ASLR error, got: %v", errs)
+	}
+}
+
+func TestCurrentSettings(t *testing.T) {
+	base := t.TempDir()
+	writeSysFile(t, base, "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "performance\n")
+	writeSysFile(t, base, "sys/devices/system/cpu/cpu1/cpufreq/scaling_governor", "performance\n")
+	writeSysFile(t, base, "sys/devices/system/cpu/cpufreq/boost", "1\n")
+	writeSysFile(t, base, "proc/sys/kernel/randomize_va_space", "2\n")
+
+	settings, err := CurrentSettings(base)
+	if err != nil {
+		t.Fatalf("CurrentSettings() error = %v", err)
+	}
+	if settings.CPUGovernor != "performance" {
+		t.Errorf("CPUGovernor = %q, want %q", settings.CPUGovernor, "performance")
+	}
+	if !settings.TurboBoost {
+		t.Error("TurboBoost = false, want true")
+	}
+	if !settings.ASLR {
+		t.Error("ASLR = false, want true")
 	}
 }

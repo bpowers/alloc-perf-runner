@@ -47,3 +47,24 @@ func TestLoadMissingFile(t *testing.T) {
 		t.Fatal("expected error for missing file")
 	}
 }
+
+func TestFindRepoRootWithGitFile(t *testing.T) {
+	root := t.TempDir()
+	gitFile := filepath.Join(root, ".git")
+	if err := os.WriteFile(gitFile, []byte("gitdir: /tmp/fake-git-dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := FindRepoRoot(sub)
+	if err != nil {
+		t.Fatalf("FindRepoRoot() error = %v", err)
+	}
+	if got != root {
+		t.Fatalf("FindRepoRoot() = %q, want %q", got, root)
+	}
+}

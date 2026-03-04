@@ -2,6 +2,7 @@ package bench
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -69,27 +70,61 @@ func TestBuildArgs(t *testing.T) {
 
 func TestBuildEnv(t *testing.T) {
 	t.Run("with shared lib", func(t *testing.T) {
+		t.Setenv("LD_PRELOAD", "/tmp/old-preload.so")
+		t.Setenv("MALLOCSTATS", "1")
+		t.Setenv("MIMALLOC_VERBOSE", "1")
+		t.Setenv("MESH_DIAG", "1")
+		t.Setenv("TCMALLOC_SAMPLE_PARAMETER", "1")
+		t.Setenv("JE_MALLOC_CONF", "junk")
+		t.Setenv("LANG", "fr_FR.UTF-8")
+		t.Setenv("LC_ALL", "fr_FR.UTF-8")
+
 		env := buildEnv("/path/to/libmesh.so")
-		found := false
-		for _, e := range env {
-			if e == "LD_PRELOAD=/path/to/libmesh.so" {
-				found = true
-				break
-			}
+
+		envMap := envAsMap(env)
+		if envMap["LD_PRELOAD"] != "/path/to/libmesh.so" {
+			t.Fatalf("LD_PRELOAD = %q, want %q", envMap["LD_PRELOAD"], "/path/to/libmesh.so")
 		}
-		if !found {
-			t.Error("LD_PRELOAD not found in env")
+		if envMap["LC_ALL"] != "C" {
+			t.Fatalf("LC_ALL = %q, want %q", envMap["LC_ALL"], "C")
+		}
+		if envMap["LANG"] != "C" {
+			t.Fatalf("LANG = %q, want %q", envMap["LANG"], "C")
+		}
+
+		for _, key := range []string{"MALLOCSTATS", "MIMALLOC_VERBOSE", "MESH_DIAG", "TCMALLOC_SAMPLE_PARAMETER", "JE_MALLOC_CONF"} {
+			if _, ok := envMap[key]; ok {
+				t.Errorf("%s should be removed from env", key)
+			}
 		}
 	})
 
 	t.Run("without shared lib", func(t *testing.T) {
+		t.Setenv("LD_PRELOAD", "/tmp/old-preload.so")
 		env := buildEnv("")
-		for _, e := range env {
-			if len(e) > 10 && e[:11] == "LD_PRELOAD=" {
-				t.Error("LD_PRELOAD should not be set when SharedLib is empty")
-			}
+		envMap := envAsMap(env)
+		if _, ok := envMap["LD_PRELOAD"]; ok {
+			t.Error("LD_PRELOAD should not be set when SharedLib is empty")
+		}
+		if envMap["LC_ALL"] != "C" {
+			t.Fatalf("LC_ALL = %q, want %q", envMap["LC_ALL"], "C")
+		}
+		if envMap["LANG"] != "C" {
+			t.Fatalf("LANG = %q, want %q", envMap["LANG"], "C")
 		}
 	})
+}
+
+func envAsMap(env []string) map[string]string {
+	m := make(map[string]string, len(env))
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		m[k] = v
+	}
+	return m
 }
 
 func TestExtractTimeOutput(t *testing.T) {

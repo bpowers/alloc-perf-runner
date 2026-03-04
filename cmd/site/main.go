@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bpowers/alloc-perf-runner/internal/config"
 )
@@ -27,12 +28,14 @@ type CommitData struct {
 	SHA        string          `json:"sha"`
 	Date       string          `json:"date"`
 	Benchmarks json.RawMessage `json:"benchmarks"`
+	sortDate   time.Time       `json:"-"`
 }
 
 type metadataFile struct {
 	MachineID  string `json:"machine_id"`
 	Commit     string `json:"commit"`
 	CommitDate string `json:"commit_date"`
+	Date       string `json:"date"`
 	Allocator  string `json:"allocator"`
 }
 
@@ -131,6 +134,10 @@ func generate(repoRoot string) (string, error) {
 				if err := json.Unmarshal(metaData, &meta); err != nil {
 					return "", fmt.Errorf("parsing %s: %w", metaPath, err)
 				}
+				commitTime, err := effectiveCommitTime(metaPath, meta)
+				if err != nil {
+					return "", err
+				}
 
 				benchData, err := os.ReadFile(benchPath)
 				if err != nil {
@@ -156,8 +163,9 @@ func generate(repoRoot string) (string, error) {
 					result.Machines[machineID].Allocators[allocator].Commits,
 					CommitData{
 						SHA:        meta.Commit,
-						Date:       meta.CommitDate,
+						Date:       commitTime.Format(time.RFC3339),
 						Benchmarks: benchJSON,
+						sortDate:   commitTime,
 					},
 				)
 			}
@@ -167,7 +175,10 @@ func generate(repoRoot string) (string, error) {
 	for _, machineData := range result.Machines {
 		for _, allocData := range machineData.Allocators {
 			sort.Slice(allocData.Commits, func(i, j int) bool {
-				return allocData.Commits[i].Date < allocData.Commits[j].Date
+				if allocData.Commits[i].sortDate.Equal(allocData.Commits[j].sortDate) {
+					return allocData.Commits[i].SHA < allocData.Commits[j].SHA
+				}
+				return allocData.Commits[i].sortDate.Before(allocData.Commits[j].sortDate)
 			})
 		}
 	}
@@ -176,7 +187,7 @@ func generate(repoRoot string) (string, error) {
 }
 
 type benchResult struct {
-	Name  string `json:"name"`
+	Name  string   `json:"name"`
 	Lines []string `json:"lines"`
 }
 
@@ -205,6 +216,21 @@ func parseBenchTxt(content string) []benchResult {
 	}
 
 	return results
+}
+
+func effectiveCommitTime(metaPath string, meta metadataFile) (time.Time, error) {
+	raw := strings.TrimSpace(meta.CommitDate)
+	if raw == "" {
+		raw = strings.TrimSpace(meta.Date)
+	}
+	if raw == "" {
+		return time.Time{}, fmt.Errorf("%s: both commit_date and date are empty", metaPath)
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parsing timestamp %q in %s: %w", raw, metaPath, err)
+	}
+	return t.UTC(), nil
 }
 
 func marshalDeterministic(data *SiteData) (string, error) {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -97,11 +98,69 @@ func buildArgs(cfg RunConfig, bench Benchmark, executable string) []string {
 }
 
 func buildEnv(sharedLib string) []string {
-	env := os.Environ()
-	if sharedLib != "" {
-		env = append(env, "LD_PRELOAD="+sharedLib)
+	return BuildEnv(sharedLib, nil)
+}
+
+var strippedEnvKeys = map[string]struct{}{
+	"GLIBC_TUNABLES": {},
+	"JE_MALLOC_CONF": {},
+	"JEMALLOC_CONF":  {},
+	"LANG":           {},
+	"LC_ALL":         {},
+	"LD_PRELOAD":     {},
+	"MALLOC_CONF":    {},
+	"MALLOCSTATS":    {},
+}
+
+var strippedEnvPrefixes = []string{
+	"HOARD_",
+	"JEMALLOC_",
+	"MESH_",
+	"MIMALLOC_",
+	"TCMALLOC_",
+}
+
+func BuildEnv(sharedLib string, extra map[string]string) []string {
+	base := make([]string, 0, len(os.Environ())+len(extra)+4)
+	for _, kv := range os.Environ() {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if shouldStripEnvKey(key) {
+			continue
+		}
+		base = append(base, kv)
 	}
-	return env
+	base = append(base, "LC_ALL=C", "LANG=C")
+	if sharedLib != "" {
+		base = append(base, "LD_PRELOAD="+sharedLib)
+	}
+	if len(extra) == 0 {
+		return base
+	}
+
+	keys := make([]string, 0, len(extra))
+	for key := range extra {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		base = append(base, key+"="+extra[key])
+	}
+	return base
+}
+
+func shouldStripEnvKey(key string) bool {
+	if _, ok := strippedEnvKeys[key]; ok {
+		return true
+	}
+	for _, prefix := range strippedEnvPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // extractTimeOutput splits stderr into the GNU time line (last line matching

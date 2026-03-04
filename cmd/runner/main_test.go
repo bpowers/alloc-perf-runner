@@ -1,11 +1,16 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 
+	"github.com/bpowers/alloc-perf-runner/internal/collect"
 	"github.com/bpowers/alloc-perf-runner/internal/config"
+	"github.com/bpowers/alloc-perf-runner/internal/machine"
 )
 
 func TestFindRepoRoot(t *testing.T) {
@@ -120,6 +125,69 @@ func TestAtomicPublish(t *testing.T) {
 			t.Errorf("new content = %q, want %q", data, "new")
 		}
 	})
+
+	t.Run("rolls back when publish rename fails", func(t *testing.T) {
+		tmp := t.TempDir()
+
+		final := filepath.Join(tmp, "data", "machine1", "mesh", "abc123")
+		if err := os.MkdirAll(final, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(final, "old.txt"), []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		staging := filepath.Join(tmp, "staging")
+		if err := os.Mkdir(staging, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(staging, "new.txt"), []byte("new"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		simulatedErr := errors.New("simulated rename failure")
+		var renameCalls int
+		ops := publishOps{
+			mkdirAll: os.MkdirAll,
+			removeAll: func(path string) error {
+				return os.RemoveAll(path)
+			},
+			rename: func(oldpath, newpath string) error {
+				renameCalls++
+				if oldpath == staging && newpath == final {
+					return simulatedErr
+				}
+				return os.Rename(oldpath, newpath)
+			},
+		}
+
+		err := atomicPublishWithOps(staging, final, ops)
+		if err == nil {
+			t.Fatal("atomicPublishWithOps should fail when final rename fails")
+		}
+		if !errors.Is(err, simulatedErr) {
+			t.Fatalf("error = %v, want wrapped simulated error", err)
+		}
+		if renameCalls < 2 {
+			t.Fatalf("expected at least 2 rename calls, got %d", renameCalls)
+		}
+
+		oldData, err := os.ReadFile(filepath.Join(final, "old.txt"))
+		if err != nil {
+			t.Fatalf("reading rolled-back old file: %v", err)
+		}
+		if string(oldData) != "old" {
+			t.Errorf("old file content = %q, want %q", oldData, "old")
+		}
+
+		if _, err := os.Stat(filepath.Join(final, "new.txt")); !os.IsNotExist(err) {
+			t.Error("new file should not exist after rollback")
+		}
+
+		if _, err := os.Stat(staging); err != nil {
+			t.Fatalf("staging directory should still exist after failed publish: %v", err)
+		}
+	})
 }
 
 func TestParseRunFlags(t *testing.T) {
@@ -186,4 +254,60 @@ func TestParseRunFlags(t *testing.T) {
 			t.Errorf("benchmarks = %q, want %q", flags.benchmarks, "cfrac,espresso")
 		}
 	})
+
+	t.Run("rejects non-positive iterations", func(t *testing.T) {
+		_, err := parseRunFlags([]string{"--allocator", "mesh", "--iterations", "0"})
+		if err == nil {
+			t.Fatal("expected error for --iterations=0")
+		}
+	})
+
+	t.Run("rejects non-positive bench-timeout", func(t *testing.T) {
+		_, err := parseRunFlags([]string{"--allocator", "mesh", "--bench-timeout", "0s"})
+		if err == nil {
+			t.Fatal("expected error for --bench-timeout=0s")
+		}
+	})
+}
+
+func TestBuildRunMetadataUsesObservedSettings(t *testing.T) {
+	info := &machine.Info{
+		CPU:      "Test CPU",
+		Arch:     "amd64",
+		Kernel:   "6.0.0-test",
+		Hostname: "perfbox",
+		RAMGB:    32,
+	}
+	settings := &machine.Settings{
+		CPUGovernor: "powersave",
+		TurboBoost:  true,
+		ASLR:        true,
+	}
+
+	benchmarks := []string{"cfrac", "malloc-large"}
+	commitDate := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	runDate := time.Date(2026, 1, 3, 4, 5, 6, 0, time.UTC)
+
+	got := buildRunMetadata("machine-a", "mesh", "deadbeef", commitDate, runDate, 7, benchmarks, info, settings)
+	want := &collect.Metadata{
+		MachineID:   "machine-a",
+		CPU:         "Test CPU",
+		Arch:        "amd64",
+		Kernel:      "6.0.0-test",
+		Hostname:    "perfbox",
+		RAMGB:       32,
+		Allocator:   "mesh",
+		Commit:      "deadbeef",
+		CommitDate:  "2026-01-02T03:04:05Z",
+		Date:        "2026-01-03T04:05:06Z",
+		Iterations:  7,
+		CPUGovernor: "powersave",
+		TurboBoost:  true,
+		ASLR:        true,
+		Benchmarks:  []string{"cfrac", "malloc-large"},
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("buildRunMetadata mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
 }

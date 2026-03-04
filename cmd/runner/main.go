@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bpowers/alloc-perf-runner/internal/bench"
@@ -95,6 +96,12 @@ func parseRunFlags(args []string) (*runFlags, error) {
 	if f.allocator == "" {
 		return nil, fmt.Errorf("--allocator is required")
 	}
+	if f.iterations <= 0 {
+		return nil, fmt.Errorf("--iterations must be > 0 (got %d)", f.iterations)
+	}
+	if f.benchTimeout <= 0 {
+		return nil, fmt.Errorf("--bench-timeout must be > 0 (got %s)", f.benchTimeout)
+	}
 	return f, nil
 }
 
@@ -120,6 +127,10 @@ func cmdRun(ctx context.Context, args []string) error {
 
 	if err := machine.ValidateErr("/"); err != nil {
 		return fmt.Errorf("machine validation failed: %w", err)
+	}
+	settings, err := machine.CurrentSettings("/")
+	if err != nil {
+		return fmt.Errorf("collecting machine settings: %w", err)
 	}
 
 	info, err := machine.Collect()
@@ -237,23 +248,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		commitID = "system"
 	}
 
-	meta := &collect.Metadata{
-		MachineID:   machineID,
-		CPU:         info.CPU,
-		Arch:        info.Arch,
-		Kernel:      info.Kernel,
-		Hostname:    info.Hostname,
-		RAMGB:       info.RAMGB,
-		Allocator:   flags.allocator,
-		Commit:      commitID,
-		CommitDate:  formatCommitDate(result.CommitDate),
-		Date:        time.Now().UTC().Format(time.RFC3339),
-		Iterations:  flags.iterations,
-		CPUGovernor: "performance",
-		TurboBoost:  false,
-		ASLR:        false,
-		Benchmarks:  benchNames,
-	}
+	meta := buildRunMetadata(machineID, flags.allocator, commitID, result.CommitDate, time.Now().UTC(), flags.iterations, benchNames, info, settings)
 
 	metaFile, err := os.Create(filepath.Join(staging, "metadata.json"))
 	if err != nil {
@@ -312,12 +307,7 @@ func runMallocStats(ctx context.Context, staging string, cfg bench.RunConfig, su
 	cmd := exec.CommandContext(ctx, allArgs[0], allArgs[1:]...)
 	cmd.Dir = os.TempDir()
 
-	env := os.Environ()
-	if cfg.SharedLib != "" {
-		env = append(env, "LD_PRELOAD="+cfg.SharedLib)
-	}
-	env = append(env, "MALLOCSTATS=1")
-	cmd.Env = env
+	cmd.Env = bench.BuildEnv(cfg.SharedLib, map[string]string{"MALLOCSTATS": "1"})
 
 	if statsBench.StdinFile != "" {
 		f, err := os.Open(filepath.Join(cfg.RepoRoot, statsBench.StdinFile))
@@ -354,12 +344,63 @@ func atomicPublish(staging, finalDir string) error {
 		return fmt.Errorf("creating parent directory %s: %w", parentDir, err)
 	}
 
-	if err := os.RemoveAll(finalDir); err != nil {
-		return fmt.Errorf("removing existing directory %s: %w", finalDir, err)
+	lockPath := finalDir + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("opening publish lock %s: %w", lockPath, err)
+	}
+	defer lockFile.Close()
+
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("acquiring publish lock %s: %w", lockPath, err)
+	}
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+
+	return atomicPublishWithOps(staging, finalDir, publishOps{
+		mkdirAll: os.MkdirAll,
+		removeAll: func(path string) error {
+			return os.RemoveAll(path)
+		},
+		rename: os.Rename,
+	})
+}
+
+type publishOps struct {
+	mkdirAll  func(path string, perm os.FileMode) error
+	removeAll func(path string) error
+	rename    func(oldpath, newpath string) error
+}
+
+func atomicPublishWithOps(staging, finalDir string, ops publishOps) error {
+	parentDir := filepath.Dir(finalDir)
+	if err := ops.mkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("creating parent directory %s: %w", parentDir, err)
 	}
 
-	if err := os.Rename(staging, finalDir); err != nil {
+	backupDir := finalDir + ".old"
+	if err := ops.removeAll(backupDir); err != nil {
+		return fmt.Errorf("removing backup directory %s: %w", backupDir, err)
+	}
+
+	if _, err := os.Stat(finalDir); err == nil {
+		if err := ops.rename(finalDir, backupDir); err != nil {
+			return fmt.Errorf("moving existing directory %s to backup %s: %w", finalDir, backupDir, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stating existing directory %s: %w", finalDir, err)
+	}
+
+	if err := ops.rename(staging, finalDir); err != nil {
+		if _, statErr := os.Stat(backupDir); statErr == nil {
+			if rollbackErr := ops.rename(backupDir, finalDir); rollbackErr != nil {
+				return fmt.Errorf("moving staging to %s: %w (rollback failed: restoring %s from %s: %v)", finalDir, err, finalDir, backupDir, rollbackErr)
+			}
+		}
 		return fmt.Errorf("moving staging to %s: %w", finalDir, err)
+	}
+
+	if err := ops.removeAll(backupDir); err != nil {
+		return fmt.Errorf("removing backup directory %s: %w", backupDir, err)
 	}
 
 	return nil
@@ -370,6 +411,26 @@ func formatCommitDate(t time.Time) string {
 		return ""
 	}
 	return t.Format(time.RFC3339)
+}
+
+func buildRunMetadata(machineID, allocator, commitID string, commitDate, runDate time.Time, iterations int, benchNames []string, info *machine.Info, settings *machine.Settings) *collect.Metadata {
+	return &collect.Metadata{
+		MachineID:   machineID,
+		CPU:         info.CPU,
+		Arch:        info.Arch,
+		Kernel:      info.Kernel,
+		Hostname:    info.Hostname,
+		RAMGB:       info.RAMGB,
+		Allocator:   allocator,
+		Commit:      commitID,
+		CommitDate:  formatCommitDate(commitDate),
+		Date:        runDate.Format(time.RFC3339),
+		Iterations:  iterations,
+		CPUGovernor: settings.CPUGovernor,
+		TurboBoost:  settings.TurboBoost,
+		ASLR:        settings.ASLR,
+		Benchmarks:  benchNames,
+	}
 }
 
 func mustGetwd() string {

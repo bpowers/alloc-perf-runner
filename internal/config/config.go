@@ -20,7 +20,7 @@ func FindRepoRoot(startDir string) (string, error) {
 	dir := startDir
 	for {
 		gitPath := filepath.Join(dir, ".git")
-		if info, err := os.Stat(gitPath); err == nil && info.IsDir() {
+		if _, err := os.Stat(gitPath); err == nil {
 			return dir, nil
 		}
 
